@@ -252,7 +252,7 @@ fn copy_diagnostics(app: AppHandle, state: State<'_, RouterState>) -> String {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     format!(
-        "Sync Your Ear Pods v0.2.0\nOS: {}\nConfig: {}\nSources: {}\nOutputs: {}\n\nRecent Logs:\n{}",
+        "SyncAll v0.2.0\nOS: {}\nConfig: {}\nSources: {}\nOutputs: {}\n\nRecent Logs:\n{}",
         std::env::consts::OS,
         cfg_path,
         inv.as_ref().map(|i| i.sources.len()).unwrap_or(0),
@@ -289,14 +289,14 @@ pub fn run() {
             let _ = app.global_shortcut().register("CommandOrControl+Shift+M");
 
             // System Tray
-            let show_i = MenuItem::with_id(app, "show", "Show Sync Your Ear Pods", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "Show SyncAll", true, None::<&str>)?;
             let toggle_i = MenuItem::with_id(app, "toggle", "Start / Stop Routing", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &toggle_i, &quit_i])?;
 
             let _tray = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Sync Your Ear Pods")
+                .tooltip("SyncAll")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(win) = app.get_webview_window("main") {
@@ -339,5 +339,5 @@ pub fn run() {
             copy_diagnostics,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Sync Your Ear Pods");
+        .expect("error while running SyncAll");
 }

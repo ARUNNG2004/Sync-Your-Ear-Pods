@@ -1,4 +1,4 @@
-name: Release Sync Your Ear Pods
+name: Release SyncAll
 
 on:
   push:
@@ -61,8 +61,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "Sync Your Ear Pods v__VERSION__"
-          releaseBody: "Cross-platform Sync Your Ear Pods installers for Windows, macOS, and Linux."
+          releaseName: "SyncAll v__VERSION__"
+          releaseBody: "Cross-platform SyncAll installers for Windows, macOS, and Linux."
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

@@ -411,7 +411,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <Headphones size={16} color="var(--accent)" />
-          <span className="brand-title">Sync Your Ear Pods</span>
+          <span className="brand-title">SyncAll</span>
           {!config.miniMode && <span className="brand-sub">Multi-Output Audio Router</span>}
         </div>
 
@@ -993,8 +993,8 @@ export default function App() {
                       {newDevType === "windows" && (
                         <div className="note-box" style={{ marginTop: 0 }}>
                           <strong>Windows Laptop Setup:</strong> 1. Download and run the{" "}
-                          <strong>Sync Your Ear Pods</strong> Windows installer (
-                          <code>SyncYourEarPods_setup.exe</code>) on your laptop. 2. Keep the
+                          <strong>SyncAll</strong> Windows installer (
+                          <code>SyncAll_setup.exe</code>) on your laptop. 2. Keep the
                           Windows app running and enter the pairing code below.{" "}
                           <button
                             className="btn btn-sm"
@@ -1015,7 +1015,7 @@ export default function App() {
                           <span>Pairing Code:</span>
                           <strong className="mono">{pairingCode}</strong>
                           <span style={{ color: "var(--fg-muted)" }}>
-                            Link: syncyourearpods://pair?code={pairingCode}
+                            Link: syncall://pair?code={pairingCode}
                           </span>
                         </div>
                         <div className="toolbar-right">
@@ -1023,7 +1023,7 @@ export default function App() {
                             className="btn btn-sm"
                             onClick={async () => {
                               await navigator.clipboard.writeText(
-                                `syncyourearpods://pair?code=${pairingCode}`
+                                `syncall://pair?code=${pairingCode}`
                               );
                               pushToast("info", "Connection link copied");
                             }}

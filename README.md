@@ -1,10 +1,10 @@
-# Sync Your Ear Pods
+# SyncAll
 
 [![Open Source](https://img.shields.io/badge/Open%20Source-100%25-brightgreen.svg)](https://opensource.org/)
 [![Contributions Welcome](https://img.shields.io/badge/Contributions-Welcome-blue.svg)](#contributing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](#license)
 
-**Sync Your Ear Pods** is a 100% open-source, community-driven multi-headphone and Bluetooth audio router built with **Tauri v2**, **React + TypeScript + Zustand**, and **Rust**.
+**SyncAll** is a 100% open-source, community-driven multi-headphone and Bluetooth audio router built with **Tauri v2**, **React + TypeScript + Zustand**, and **Rust**.
 
 Anyone is welcome to use, modify, and contribute to this project!
 
@@ -81,7 +81,7 @@ If you find a bug or have an idea, feel free to open an **Issue** to discuss it 
 ## Security & Checksums
 Unsigned installers will trigger **Windows SmartScreen** (*"Unknown publisher"*) or **macOS Gatekeeper** on first launch. Verify downloads against `SHA256SUMS.txt` attached to each GitHub Release:
 ```powershell
-Get-FileHash .\SyncYourEarPods_*.exe -Algorithm SHA256
+Get-FileHash .\SyncAll_*.exe -Algorithm SHA256
 ```
 
 ---
