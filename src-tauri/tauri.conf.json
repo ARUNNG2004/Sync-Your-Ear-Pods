@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Sync Your Ear Pods",
+  "productName": "SyncAll",
   "version": "0.2.0",
-  "identifier": "com.syncyourearpods.app",
+  "identifier": "com.syncall.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Sync Your Ear Pods",
+        "title": "SyncAll",
         "width": 980,
         "height": 660,
         "minWidth": 720,

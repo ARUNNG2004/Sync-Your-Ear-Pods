@@ -1,12 +1,9 @@
-name: Release Sync Your Ear Pods
+name: Release SyncAll
 
 on:
   push:
-    branches:
-      - "**"
     tags:
       - "v*"
-
   workflow_dispatch:
 
 permissions:
@@ -20,13 +17,10 @@ jobs:
         include:
           - platform: macos-latest
             args: "--target aarch64-apple-darwin"
-
           - platform: macos-latest
             args: "--target x86_64-apple-darwin"
-
           - platform: ubuntu-22.04
             args: ""
-
           - platform: windows-latest
             args: ""
 
@@ -34,13 +28,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
+          cache: "npm"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -56,12 +50,7 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libasound2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev
 
       - name: Install frontend dependencies
         run: npm ci
@@ -71,9 +60,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}-{1}', github.run_number, github.run_attempt) }}
-          releaseName: ${{ github.ref_type == 'tag' && github.ref_name || format('Sync Your Ear Pods Build {0}', github.run_number) }}
-          releaseBody: "Cross-platform Sync Your Ear Pods installers for Windows, macOS, and Linux."
-          releaseDraft: false
+          tagName: v__VERSION__
+          releaseName: "SyncAll v__VERSION__"
+          releaseBody: "Cross-platform SyncAll installers for Windows, macOS, and Linux."
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          if [ -d "src-tauri/target" ]; then
+            find src-tauri/target -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) -exec sha256sum {} + > SHA256SUMS.txt || true
+          fi
