@@ -95,6 +95,8 @@ jobs:
           java-version: "17"
 
       - name: Install Android NDK & SDK packages
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
@@ -108,11 +110,15 @@ jobs:
         run: npm ci
 
       - name: Initialize Tauri Android
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          NDK_HOME: /usr/local/lib/android/sdk/ndk/26.3.11579264
         run: npx tauri android init
 
       - name: Build Android APK
         env:
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          NDK_HOME: /usr/local/lib/android/sdk/ndk/26.3.11579264
         run: npm run tauri android build -- --apk
 
       - name: Upload Android APK
