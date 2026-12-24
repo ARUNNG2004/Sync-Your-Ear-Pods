@@ -15,12 +15,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;
+#[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, State,
 };
+use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(desktop)]
 use tauri_plugin_autostart::MacosLauncher;
+#[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 fn config_file_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -228,6 +231,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_mini_mode(app: AppHandle, mini: bool) -> Result<(), String> {
+    #[cfg(desktop)]
     if let Some(win) = app.get_webview_window("main") {
         if mini {
             let _ = win.set_always_on_top(true);
@@ -237,6 +241,8 @@ fn set_mini_mode(app: AppHandle, mini: bool) -> Result<(), String> {
             let _ = win.set_size(tauri::LogicalSize::new(980.0, 660.0));
         }
     }
+    #[cfg(not(desktop))]
+    let _ = (app, mini);
     Ok(())
 }
 
@@ -263,56 +269,66 @@ fn copy_diagnostics(app: AppHandle, state: State<'_, RouterState>) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
-        }))
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            Some(vec!["--minimized"]),
-        ))
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        let _ = app.emit("hotkey-toggle-mute", ());
-                    }
-                })
-                .build(),
-        )
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }))
+            .plugin(tauri_plugin_autostart::init(
+                MacosLauncher::LaunchAgent,
+                Some(vec!["--minimized"]),
+            ))
+            .plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(|app, _shortcut, event| {
+                        if event.state() == ShortcutState::Pressed {
+                            let _ = app.emit("hotkey-toggle-mute", ());
+                        }
+                    })
+                    .build(),
+            );
+    }
+
+    builder
         .manage(RouterState::default())
         .setup(|app| {
-            // Register default global shortcut Ctrl+Shift+M
-            let _ = app.global_shortcut().register("CommandOrControl+Shift+M");
+            #[cfg(desktop)]
+            {
+                // Register default global shortcut Ctrl+Shift+M
+                let _ = app.global_shortcut().register("CommandOrControl+Shift+M");
 
-            // System Tray
-            let show_i = MenuItem::with_id(app, "show", "Show SyncAll", true, None::<&str>)?;
-            let toggle_i = MenuItem::with_id(app, "toggle", "Start / Stop Routing", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &toggle_i, &quit_i])?;
+                // System Tray
+                let show_i = MenuItem::with_id(app, "show", "Show SyncAll", true, None::<&str>)?;
+                let toggle_i = MenuItem::with_id(app, "toggle", "Start / Stop Routing", true, None::<&str>)?;
+                let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_i, &toggle_i, &quit_i])?;
 
-            let _tray = TrayIconBuilder::new()
-                .menu(&menu)
-                .tooltip("SyncAll")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                let _tray = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("SyncAll")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
                         }
-                    }
-                    "toggle" => {
-                        let _ = app.emit("tray-toggle-routing", ());
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .build(app)?;
+                        "toggle" => {
+                            let _ = app.emit("tray-toggle-routing", ());
+                        }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .build(app)?;
+            }
 
             start_hotplug_watcher(app.handle().clone());
             Ok(())

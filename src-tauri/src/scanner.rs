@@ -188,3 +188,18 @@ impl DeviceScanner for OsDeviceScanner {
         Ok(())
     }
 }
+
+#[cfg(target_os = "android")]
+impl DeviceScanner for OsDeviceScanner {
+    fn scan(&self) -> Vec<BluetoothDeviceEntry> {
+        Vec::new()
+    }
+
+    fn open_bluetooth_settings(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn open_sound_settings(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
