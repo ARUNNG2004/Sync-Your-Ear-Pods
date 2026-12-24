@@ -3,8 +3,8 @@
 :root {
   --chrome: #f9f8f0;
   --editor: #faf9f2;
-  --panel: #ffffff;
-  --panel-glass: rgba(255, 255, 255, 0.92);
+  --panel: rgba(255, 255, 255, 0.78);
+  --panel-glass: rgba(255, 255, 255, 0.65);
   --hover: #f0efe4;
   --input: #ffffff;
   --input-border: #e4e2d5;
@@ -658,4 +658,62 @@ body,
   flex-direction: column;
   align-items: center;
   gap: 10px;
+}
+
+/* Glassmorphism & Responsive Mobile View */
+.topbar,
+.sidebar,
+.statusbar,
+.card,
+.panel,
+.master-pill {
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    height: auto;
+    min-height: 48px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .brand-sub {
+    display: none;
+  }
+
+  .topbar-actions {
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+
+  .workbench-body,
+  .main-layout {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    width: 100% !important;
+    height: auto !important;
+    flex-direction: row !important;
+    justify-content: space-around;
+    border-right: none !important;
+    border-bottom: 1px solid var(--border);
+    padding: 6px 8px !important;
+  }
+
+  .content,
+  .editor-area {
+    padding: 12px !important;
+  }
+
+  button,
+  .btn,
+  .nav-item {
+    min-height: 40px;
+    border-radius: 12px;
+  }
 }
