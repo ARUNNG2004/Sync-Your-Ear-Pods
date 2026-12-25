@@ -1,0 +1,72 @@
+name: Check
+
+# Tests every branch and pull request. Unlike release.yml, this never publishes anything.
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev \
+            pulseaudio pulseaudio-utils sox xvfb dbus-x11
+
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+
+      - name: Build the app
+        run: npm run tauri build -- --debug ${{ runner.os == 'macOS' && '--bundles app' || '--no-bundle' }}
+
+      - name: Check the macOS signature and permission text
+        if: runner.os == 'macOS'
+        run: |
+          APP=src-tauri/target/debug/bundle/macos/SyncAll.app
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --display --entitlements - "$APP" 2>&1 | grep -A3 audio-input
+          plutil -extract NSMicrophoneUsageDescription raw "$APP/Contents/Info.plist"
+
+      - name: Test real sound on macOS
+        if: runner.os == 'macOS'
+        timeout-minutes: 8
+        run: |
+          brew install --quiet sox blackhole-2ch blackhole-16ch blackhole-64ch
+          sudo killall coreaudiod
+          sleep 5
+          bash tests/e2e-sound.sh src-tauri/target/debug/bundle/macos/SyncAll.app/Contents/MacOS/sync-your-ear-pods
+
+      - name: Test real sound on Linux
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: |
+          pulseaudio --start --exit-idle-time=-1
+          for name in test_a test_b test_c; do
+            pactl load-module module-null-sink sink_name=$name rate=48000 sink_properties=device.description=$name
+          done
+          xvfb-run -a bash tests/e2e-sound.sh src-tauri/target/debug/sync-your-ear-pods

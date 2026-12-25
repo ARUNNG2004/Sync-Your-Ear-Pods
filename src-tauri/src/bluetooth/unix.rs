@@ -1,7 +1,7 @@
 //! macOS and Linux: list paired devices. Pairing still happens in the system settings there.
 
 use super::EventSink;
-use crate::audio::{classify_device, list_devices};
+use crate::audio::{classify_device, list_devices, lists_real_devices};
 use crate::devices::{
     merge_devices, normalize_address, BluetoothNode, DeviceEntry, DeviceSnapshot, EndpointNode,
     RadioState,
@@ -80,13 +80,20 @@ pub fn snapshot() -> Result<DeviceSnapshot, String> {
     for node in &mut nodes {
         node.container = Some(node.address.clone());
     }
+    let show_all = lists_real_devices();
     let endpoints = list_devices()?
         .outputs
         .into_iter()
         .filter_map(|output| {
-            let owner = nodes.iter().find(|n| !n.name.is_empty() && output.name.contains(&n.name));
-            // ALSA lists dozens of aliases for each sound card, so on Linux keep Bluetooth only.
-            (owner.is_some() || cfg!(target_os = "macos")).then(|| EndpointNode {
+            // Linux puts the address in the id: "bluez_output.02_00_00_00_00_01.1".
+            let id = normalize_address(&output.id);
+            let owner = nodes
+                .iter()
+                .find(|n| output.kind == "bt" && id.contains(&n.address))
+                .or_else(|| {
+                    nodes.iter().find(|n| !n.name.is_empty() && output.name.contains(&n.name))
+                });
+            (owner.is_some() || show_all).then(|| EndpointNode {
                 container: owner.map(|n| n.address.clone()),
                 bluetooth: owner.is_some(),
                 active: true,
@@ -120,8 +127,9 @@ pub fn pair(_id: &str, _sink: EventSink) -> Result<DeviceEntry, String> {
 
 pub fn answer_pairing(_accept: bool, _pin: String) {}
 
+/// Connecting happens in the system settings, so take the user there.
 pub fn connect(_address: &str) -> Result<(), String> {
-    Err(UNSUPPORTED.into())
+    crate::os_settings::open_bluetooth()
 }
 
 pub fn disconnect(_address: &str) -> Result<(), String> {

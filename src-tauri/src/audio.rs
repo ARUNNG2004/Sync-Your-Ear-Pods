@@ -173,6 +173,10 @@ pub fn classify_device(name: &str) -> &'static str {
         "built-in",
         "internal",
     ];
+    // "MacBook Pro Speakers", "iMac Speakers", "Mac mini Speakers"
+    if low.contains("mac") && low.ends_with("speakers") {
+        return "int";
+    }
     if low.starts_with("speakers") && int_keywords.iter().any(|k| low.contains(k)) {
         return "int";
     }
@@ -182,6 +186,10 @@ pub fn classify_device(name: &str) -> &'static str {
         || low.contains("earphone")
         || low.contains("usb")
         || low.contains("hdmi")
+        // Screens: "LG TV (NVIDIA High Definition Audio)", "DELL (Intel(R) Display Audio)"
+        || low.contains("nvidia")
+        || low.contains("amd high definition")
+        || low.contains("display audio")
     {
         return "ext";
     }
@@ -197,14 +205,15 @@ pub fn classify_device(name: &str) -> &'static str {
 #[cfg(not(target_os = "android"))]
 pub fn start_hotplug_watcher(app: AppHandle) {
     thread::spawn(move || {
-        let mut last_ids: Option<Vec<String>> = None;
+        let mut last: Option<(Vec<String>, String)> = None;
         loop {
             if let Ok(inv) = list_devices() {
-                let ids: Vec<String> = inv.outputs.iter().map(|d| d.id.clone()).collect();
-                if last_ids.as_ref().is_some_and(|last| *last != ids) {
+                let ids = inv.outputs.iter().map(|d| d.id.clone()).collect();
+                let now = Some((ids, inv.default_source_id.clone()));
+                if last.is_some() && last != now {
                     let _ = app.emit("devices-changed", inv);
                 }
-                last_ids = Some(ids);
+                last = now;
             }
             thread::sleep(Duration::from_secs(3));
         }
@@ -601,6 +610,8 @@ mod platform {
         let mut eq = ToneEq::new(chosen_rate);
         let mut resampler = StereoResampler::new(48000, chosen_rate);
         let mut underruns: u32 = 0;
+        // Whether the device had sound to play the last time we looked.
+        let mut fed = false;
         let mut peak_hold: f32 = 0.0;
         let mut last_meter = Instant::now();
         let mut scratch = vec![0.0_f32; 4096];
@@ -645,8 +656,14 @@ mod platform {
 
             let available_in = cons.occupied_len();
             if available_in < 256 {
-                if cur_params.enabled && !cur_params.muted && !m_muted {
+                // Our queue is often empty between two blocks. It only matters once the device has
+                // played everything it had.
+                let ran_dry = audio_client
+                    .get_available_space_in_frames()
+                    .is_ok_and(|space| space >= buffer_frames);
+                if fed && ran_dry {
                     underruns = underruns.saturating_add(1);
+                    fed = false;
                 }
                 thread::sleep(Duration::from_millis(4));
                 continue;
@@ -660,6 +677,7 @@ mod platform {
             }
 
             if !cur_params.enabled || cur_params.muted || m_muted {
+                fed = false;
                 continue;
             }
 
@@ -710,6 +728,7 @@ mod platform {
                 emit_status(&app, &row.uid, "error", "Stream error");
                 break;
             }
+            fed = true;
         }
 
         let _ = audio_client.stop_stream();
@@ -770,425 +789,23 @@ mod platform {
 use crate::mobile as platform;
 
 #[cfg(not(any(target_os = "windows", target_os = "android")))]
-mod platform {
-    use super::*;
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use std::sync::mpsc;
-
-    pub fn list_devices() -> Result<DeviceInventory, String> {
-        let host = cpal::default_host();
-        let default_in_name = host
-            .default_input_device()
-            .and_then(|d| d.name().ok())
-            .unwrap_or_default();
-        let default_out_name = host
-            .default_output_device()
-            .and_then(|d| d.name().ok())
-            .unwrap_or_default();
-
-        let mut sources = Vec::new();
-        let mut default_source_id = String::new();
-        if let Ok(inputs) = host.input_devices() {
-            for dev in inputs {
-                let Ok(name) = dev.name() else { continue };
-                let cfg = dev.default_input_config().ok();
-                let sample_rate = cfg.as_ref().map(|c| c.sample_rate().0).unwrap_or(48000);
-                let channels = cfg.as_ref().map(|c| c.channels()).unwrap_or(2);
-                let low = name.to_lowercase();
-                let is_virtual_loopback = low.contains("blackhole")
-                    || low.contains("loopback")
-                    || low.contains("soundflower")
-                    || low.contains("monitor");
-                let display_name = if is_virtual_loopback && cfg!(target_os = "macos") {
-                    format!("{name} (System Audio)")
-                } else {
-                    name.clone()
-                };
-                let is_default = if cfg!(target_os = "linux") && low.contains("monitor") {
-                    true
-                } else {
-                    name == default_in_name
-                };
-                if is_default && default_source_id.is_empty() {
-                    default_source_id = name.clone();
-                }
-                sources.push(AudioDeviceInfo {
-                    id: name.clone(),
-                    name: display_name,
-                    kind: classify_device(&name).to_string(),
-                    sample_rate,
-                    channels,
-                    is_default,
-                    is_hfp: channels == 1 && sample_rate <= 16000,
-                    is_virtual_loopback,
-                    alias_ids: Vec::new(),
-                });
-            }
-        }
-
-        let mut outputs = Vec::new();
-        if let Ok(outs) = host.output_devices() {
-            for dev in outs {
-                let Ok(name) = dev.name() else { continue };
-                let cfg = dev.default_output_config().ok();
-                let sample_rate = cfg.as_ref().map(|c| c.sample_rate().0).unwrap_or(48000);
-                let channels = cfg.as_ref().map(|c| c.channels()).unwrap_or(2);
-                outputs.push(AudioDeviceInfo {
-                    id: name.clone(),
-                    name: name.clone(),
-                    kind: classify_device(&name).to_string(),
-                    sample_rate,
-                    channels,
-                    is_default: name == default_out_name,
-                    is_hfp: channels == 1 && sample_rate <= 16000,
-                    is_virtual_loopback: false,
-                    alias_ids: Vec::new(),
-                });
-            }
-        }
-
-        if default_source_id.is_empty() {
-            if let Some(first) = sources.first() {
-                default_source_id = first.id.clone();
-            }
-        }
-
-        let os_platform = if cfg!(target_os = "macos") {
-            "macos"
-        } else {
-            "linux"
-        };
-
-        Ok(DeviceInventory {
-            sources,
-            outputs,
-            default_source_id,
-            os_platform: os_platform.to_string(),
-        })
-    }
-
-    fn emit_status(app: &AppHandle, uid: &str, state: &str, text: &str) {
-        let _ = app.emit(
-            "row-status",
-            RouterStatusEvent {
-                row_uid: uid.to_string(),
-                state: state.to_string(),
-                text: text.to_string(),
-            },
-        );
-    }
-
-    pub fn start_routing(
-        app: AppHandle,
-        state: &RouterState,
-        source_id: String,
-        outputs: Vec<OutputRowConfig>,
-    ) -> Result<(), String> {
-        let running = state.begin_session();
-        {
-            let mut map = state.params.lock().map_err(|_| "Lock poisoned")?;
-            map.clear();
-            for row in &outputs {
-                map.insert(
-                    row.uid.clone(),
-                    OutputParams {
-                        enabled: row.enabled,
-                        volume: row.volume,
-                        muted: row.muted,
-                        delay_ms: row.delay_ms,
-                        bass_db: row.bass_db,
-                        treble_db: row.treble_db,
-                        channel_mode: row.channel_mode,
-                    },
-                );
-            }
-        }
-
-        let host = cpal::default_host();
-        let src_rate = host
-            .input_devices()
-            .ok()
-            .and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(&source_id)))
-            .and_then(|d| d.default_input_config().ok())
-            .map(|c| c.sample_rate().0)
-            .unwrap_or(48000);
-
-        let mut producers = Vec::new();
-        for row in outputs {
-            let rb = HeapRb::<f32>::new(96_000);
-            let (prod, cons) = rb.split();
-            producers.push(prod);
-            let app_w = app.clone();
-            let running_w = running.clone();
-            let params_w = state.params.clone();
-            let master_vol = state.master_volume.clone();
-            let master_mute = state.master_muted.clone();
-            thread::spawn(move || {
-                run_cpal_output(
-                    app_w,
-                    running_w,
-                    params_w,
-                    master_vol,
-                    master_mute,
-                    src_rate,
-                    row,
-                    cons,
-                );
-            });
-        }
-
-        let app_c = app.clone();
-        let running_c = running.clone();
-        thread::spawn(move || run_cpal_capture(app_c, running_c, source_id, producers));
-        Ok(())
-    }
-
-    pub fn stop_routing(state: &RouterState) {
-        state.end_session();
-    }
-
-    fn run_cpal_capture(
-        app: AppHandle,
-        running: Arc<AtomicBool>,
-        source_id: String,
-        mut producers: Vec<ringbuf::HeapProd<f32>>,
-    ) {
-        let host = cpal::default_host();
-        let Ok(mut inputs) = host.input_devices() else {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "No input devices found");
-            return;
-        };
-        let Some(dev) = inputs.find(|d| d.name().ok().as_deref() == Some(&source_id)) else {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Source device not found");
-            return;
-        };
-
-        let Ok(cfg) = dev.default_input_config() else {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Failed to read source config");
-            return;
-        };
-        let channels = cfg.channels() as usize;
-        let last_meter = Arc::new(Mutex::new(Instant::now()));
-        let app_cb = app.clone();
-        let meter_cb = last_meter.clone();
-
-        let stream = dev.build_input_stream(
-            &cfg.into(),
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let mut stereo = Vec::with_capacity((data.len() / channels.max(1)) * 2);
-                if channels == 1 {
-                    for &s in data {
-                        stereo.push(s);
-                        stereo.push(s);
-                    }
-                } else {
-                    for frame in data.chunks_exact(channels) {
-                        stereo.push(frame[0]);
-                        stereo.push(frame[1]);
-                    }
-                }
-
-                if let Ok(mut t) = meter_cb.lock() {
-                    if t.elapsed() >= Duration::from_millis(33) && !stereo.is_empty() {
-                        let rms = (stereo.iter().map(|s| s * s).sum::<f32>()
-                            / stereo.len() as f32)
-                            .sqrt();
-                        let _ = app_cb.emit("audio-level", (rms * 3.5).min(1.0));
-                        *t = Instant::now();
-                    }
-                }
-
-                for prod in &mut producers {
-                    let _ = prod.push_slice(&stereo);
-                }
-            },
-            |_| {},
-            None,
-        );
-
-        let Ok(stream) = stream else {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Failed to open source stream");
-            return;
-        };
-        if stream.play().is_err() {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Failed to start source stream");
-            return;
-        }
-        while running.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_cpal_output(
-        app: AppHandle,
-        running: Arc<AtomicBool>,
-        params_map: Arc<Mutex<HashMap<String, OutputParams>>>,
-        master_vol: Arc<AtomicU32>,
-        master_mute: Arc<AtomicBool>,
-        src_rate: u32,
-        row: OutputRowConfig,
-        mut cons: ringbuf::HeapCons<f32>,
-    ) {
-        let host = cpal::default_host();
-        let Ok(mut outs) = host.output_devices() else {
-            emit_status(&app, &row.uid, "offline", "Offline");
-            return;
-        };
-        let Some(dev) = outs.find(|d| d.name().ok().as_deref() == Some(&row.device_id)) else {
-            emit_status(&app, &row.uid, "offline", "Offline");
-            return;
-        };
-        let Ok(cfg) = dev.default_output_config() else {
-            emit_status(&app, &row.uid, "error", "Init failed");
-            return;
-        };
-        let out_rate = cfg.sample_rate().0;
-        let out_ch = cfg.channels() as usize;
-
-        let out_rb = HeapRb::<f32>::new(96_000);
-        let (mut out_prod, mut out_cons) = out_rb.split();
-        let params_cb = params_map.clone();
-        let uid_cb = row.uid.clone();
-        let master_v_cb = master_vol.clone();
-        let master_m_cb = master_mute.clone();
-
-        let stream = dev.build_output_stream(
-            &cfg.into(),
-            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                let p = params_cb
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&uid_cb).cloned())
-                    .unwrap_or(OutputParams {
-                        enabled: true,
-                        volume: 100.0,
-                        muted: false,
-                        delay_ms: 0,
-                        bass_db: 0.0,
-                        treble_db: 0.0,
-                        channel_mode: ChannelMode::Stereo,
-                    });
-                let m_muted = master_m_cb.load(Ordering::Relaxed);
-                let m_vol = f32::from_bits(master_v_cb.load(Ordering::Relaxed));
-                if !p.enabled || p.muted || m_muted {
-                    data.fill(0.0);
-                    return;
-                }
-                let gain = (p.volume / 100.0) * (m_vol / 100.0);
-                let mut tmp = [0.0_f32; 2];
-                for frame in data.chunks_mut(out_ch.max(1)) {
-                    let got = out_cons.pop_slice(&mut tmp);
-                    let (l, r) = if got == 2 {
-                        apply_channel_mode(tmp[0], tmp[1], p.channel_mode)
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let l = soft_clip(l * gain);
-                    let r = soft_clip(r * gain);
-                    if out_ch == 1 {
-                        frame[0] = (l + r) * 0.5;
-                    } else {
-                        frame[0] = l;
-                        frame[1] = r;
-                        for extra in frame.iter_mut().skip(2) {
-                            *extra = 0.0;
-                        }
-                    }
-                }
-            },
-            |_| {},
-            None,
-        );
-
-        let Ok(stream) = stream else {
-            emit_status(&app, &row.uid, "error", "Open failed");
-            return;
-        };
-        if stream.play().is_err() {
-            emit_status(&app, &row.uid, "error", "Start failed");
-            return;
-        }
-        emit_status(&app, &row.uid, "live", "Playing");
-
-        let mut resampler = StereoResampler::new(src_rate, out_rate);
-        let mut delay_line = DelayLine::new(out_rate, 550);
-        let mut eq = ToneEq::new(out_rate);
-        let mut scratch = vec![0.0_f32; 4096];
-
-        while running.load(Ordering::SeqCst) {
-            let avail = cons.occupied_len();
-            if avail < 256 {
-                thread::sleep(Duration::from_millis(4));
-                continue;
-            }
-            let n = avail.min(scratch.len());
-            let n = n - (n % 2);
-            let popped = cons.pop_slice(&mut scratch[..n]);
-            if popped < 2 {
-                continue;
-            }
-            let mut block = resampler.process_interleaved(&scratch[..popped]);
-            if block.is_empty() {
-                continue;
-            }
-            if let Ok(m) = params_map.lock() {
-                if let Some(p) = m.get(&row.uid) {
-                    delay_line.set_delay_ms(p.delay_ms);
-                    eq.set_gains(p.bass_db, p.treble_db);
-                }
-            }
-            delay_line.process_stereo_in_place(&mut block);
-            eq.process_stereo_in_place(&mut block);
-            let _ = out_prod.push_slice(&block);
-        }
-    }
-
-    pub fn test_output(device_id: String) -> Result<(), String> {
-        let host = cpal::default_host();
-        let mut outs = host.output_devices().map_err(|e| e.to_string())?;
-        let dev = outs
-            .find(|d| d.name().ok().as_deref() == Some(&device_id))
-            .ok_or_else(|| "Device not found".to_string())?;
-        let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
-        let rate = cfg.sample_rate().0 as f32;
-        let ch = cfg.channels() as usize;
-        let mut idx = 0usize;
-        let notes = [(523.25_f32, 0.14_f32), (659.25_f32, 0.20_f32)];
-        let mut samples = Vec::new();
-        for (freq, dur) in notes {
-            let n = (rate * dur) as usize;
-            for i in 0..n {
-                let t = i as f32 / rate;
-                let env = (t / 0.015).min(1.0) * ((dur - t) / 0.04).min(1.0);
-                samples.push(0.20 * (2.0 * std::f32::consts::PI * freq * t).sin() * env);
-            }
-        }
-        let stream = dev
-            .build_output_stream(
-                &cfg.into(),
-                move |data: &mut [f32], _| {
-                    for frame in data.chunks_mut(ch.max(1)) {
-                        let s = samples.get(idx).copied().unwrap_or(0.0);
-                        idx += 1;
-                        for v in frame.iter_mut() {
-                            *v = s;
-                        }
-                    }
-                },
-                |_| {},
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
-        thread::sleep(Duration::from_millis(400));
-        Ok(())
-    }
-}
+#[path = "audio_unix.rs"]
+mod platform;
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+pub use platform::lists_real_devices;
 
 pub use platform::{list_devices, start_routing, stop_routing, test_output};
+
+#[cfg(test)]
+mod tests {
+    use super::classify_device;
+
+    #[test]
+    fn tells_built_in_speakers_from_screens() {
+        assert_eq!(classify_device("Speakers (Realtek(R) Audio)"), "int");
+        assert_eq!(classify_device("MacBook Pro Speakers"), "int");
+        assert_eq!(classify_device("LG TV (NVIDIA High Definition Audio)"), "ext");
+        assert_eq!(classify_device("DELL U2720Q (Intel(R) Display Audio)"), "ext");
+        assert_eq!(classify_device("BlackHole 2ch"), "virt");
+    }
+}

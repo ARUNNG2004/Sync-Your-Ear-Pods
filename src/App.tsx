@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -26,7 +26,6 @@ import { DevicesView } from "./components/DevicesView";
 import { DEFAULT_CONFIG, findOutput, newOutputRow, useAppStore } from "./store/useAppStore";
 import type {
   AppConfig,
-  AudioDeviceInfo,
   BufferPreset,
   ChannelMode,
   DeviceInventory,
@@ -101,6 +100,9 @@ export default function App() {
     invoke("set_system_bars", { color, dark: resolved === "dark" }).catch(() => {});
   }, [config.theme, config.accentColor]);
 
+  /** Rows of the running session. Others need a restart before they can play. */
+  const routedRows = useRef(new Set<string>());
+
   const refreshDevices = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -122,7 +124,12 @@ export default function App() {
       const inv = invArg ?? useAppStore.getState().inventory;
       const src = inv.sources.find((s) => s.id === cfg.sourceId || s.name === cfg.sourceName);
       if (!src) {
-        pushToast("warn", "Select a source playback device first.");
+        pushToast(
+          "warn",
+          inv.osPlatform === "macos"
+            ? "Install BlackHole 2ch and choose it as the source first."
+            : "Select a source playback device first."
+        );
         return;
       }
 
@@ -143,9 +150,8 @@ export default function App() {
           nextStatus[row.uid] = { state: "offline", text: "Offline" };
           continue;
         }
-        // Only Linux names its loopback sources after the output ("Monitor of ...").
-        const isSource =
-          dst.id === src.id || (inv.osPlatform === "linux" && src.name.includes(dst.name));
+        // Linux captures the "monitor" of an output, which has its own id.
+        const isSource = dst.id === src.id || `${dst.id}.monitor` === src.id;
         if (isSource) {
           nextStatus[row.uid] = { state: "live", text: "Direct" };
           directCount += 1;
@@ -186,6 +192,7 @@ export default function App() {
         });
         await invoke("set_buffer_preset", { preset: cfg.bufferPreset });
         await invoke("start_routing", { sourceId: src.id, outputs: targets });
+        routedRows.current = new Set(targets.map((t) => t.uid));
         setRunning(true);
         const total = copyCount + (directCount > 0 ? 1 : 0);
         setStatusDetail(`Routing to ${total} active output(s)`);
@@ -204,6 +211,7 @@ export default function App() {
       setLevel(0);
       setStatusDetail("Stopped");
       setRowStatus(() => ({}));
+      useAppStore.setState({ meters: {} });
     }
   }, [setLevel, setRowStatus, setRunning, setStatusDetail]);
 
@@ -233,8 +241,7 @@ export default function App() {
 
       const resolvedSource =
         inv.sources.find((s) => s.id === loadedCfg.sourceId || s.name === loadedCfg.sourceName) ||
-        inv.sources.find((s) => s.id === inv.defaultSourceId) ||
-        inv.sources[0];
+        inv.sources.find((s) => s.id === inv.defaultSourceId);
 
       const isFirstRun = !loadedCfg.outputs || loadedCfg.outputs.length === 0;
       setShowOnboarding(isFirstRun);
@@ -273,15 +280,22 @@ export default function App() {
       listen<string>("routing-stopped", (ev) => {
         setRunning(false);
         setLevel(0);
+        setRowStatus(() => ({}));
+        useAppStore.setState({ meters: {} });
         if (ev.payload) setStatusDetail(ev.payload);
       }),
       listen<DeviceInventory>("devices-changed", (ev) => {
         const ids = (inv: DeviceInventory) => inv.outputs.map((o) => o.id).join("|");
-        const changed = ids(ev.payload) !== ids(useAppStore.getState().inventory);
+        const { inventory: before, config: cfg } = useAppStore.getState();
+        const changed = ids(ev.payload) !== ids(before);
+        const cameBack = cfg.outputs.some(
+          (row) =>
+            row.enabled && findOutput(ev.payload.outputs, row) && !findOutput(before.outputs, row)
+        );
         setInventory(ev.payload);
         if (!changed) return;
         pushToast("info", "Audio devices updated");
-        if (ev.payload.osPlatform === "android") restartRouting();
+        if (ev.payload.osPlatform === "android" || cameBack) restartRouting();
       }),
       listen("hotkey-toggle-mute", () => {
         const cur = useAppStore.getState().config;
@@ -347,17 +361,21 @@ export default function App() {
   }, [addOutputs, pushToast, restartRouting]);
 
   const triggerAutoSync = async () => {
-    const ids = config.outputs
+    const targets = config.outputs
       .filter((o) => o.enabled)
-      .map((o) => findOutput(inventory.outputs, o))
-      .filter((d): d is AudioDeviceInfo => Boolean(d))
-      .map((d) => d.id);
-    if (ids.length === 0) {
+      .map((o) => ({ deviceId: findOutput(inventory.outputs, o)?.id, delayMs: o.delayMs }))
+      .filter((t) => t.deviceId);
+    if (targets.length === 0) {
       pushToast("warn", "Enable at least one connected output to run Auto-sync.");
       return;
     }
-    await invoke("auto_sync_click", { deviceIds: ids }).catch(() => {});
     pushToast("info", "Playing sync click — adjust Delay (ms) on each output until aligned");
+    // While routing, a click on the source device would be copied to all others as well. Android
+    // cannot pause: starting again would ask to allow capturing.
+    const pause = running && !isAndroid;
+    if (pause) await handleStop();
+    await invoke("auto_sync_click", { targets }).catch((err) => pushToast("error", String(err)));
+    if (pause) await handleStart();
   };
 
   const applyPreset = (name: string) => {
@@ -371,6 +389,7 @@ export default function App() {
     persistConfig(next, true);
     invoke("set_master_params", { volume: next.masterVolume, muted: next.masterMuted }).catch(() => {});
     pushToast("success", `Loaded preset "${name}"`);
+    if (preset.outputs.length > 0) restartRouting();
   };
 
   const saveCurrentAsPreset = (name: string) => {
@@ -561,6 +580,7 @@ export default function App() {
                       }
                     }}
                   >
+                    {!selectedSource && <option value={config.sourceId}>Select a source...</option>}
                     {inventory.sources.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
@@ -570,16 +590,17 @@ export default function App() {
                   {!config.miniMode && (
                     <button
                       className="btn btn-sm"
-                      onClick={() => {
-                        const def =
-                          inventory.sources.find((s) => s.id === inventory.defaultSourceId) ||
-                          inventory.sources[0];
-                        if (def) {
-                          persistConfig(
-                            { ...config, sourceId: def.id, sourceName: def.name },
-                            true
-                          );
+                      onClick={async () => {
+                        // Read the devices again: the system default may just have changed.
+                        const inv = await refreshDevices();
+                        const def = inv?.sources.find((s) => s.id === inv.defaultSourceId);
+                        if (!def) {
+                          if (inv) pushToast("warn", "No system sound source found.");
+                          return;
                         }
+                        const cfg = useAppStore.getState().config;
+                        persistConfig({ ...cfg, sourceId: def.id, sourceName: def.name }, true);
+                        await restartRouting();
                       }}
                     >
                       Use Default
@@ -635,7 +656,6 @@ export default function App() {
                   config.outputs.map((row) => {
                     const liveDev = findOutput(inventory.outputs, row);
                     const kind: DeviceKind = liveDev?.kind ?? "ext";
-                    const meter = meters[row.uid];
                     const st: RowRuntimeStatus = rowStatus[row.uid] ?? (
                       !row.deviceName
                         ? { state: "idle", text: "Choose..." }
@@ -647,6 +667,7 @@ export default function App() {
                         ? { state: "muted", text: "Muted" }
                         : { state: "idle", text: "Ready" }
                     );
+                    const meter = st.state === "live" ? meters[row.uid] : undefined;
 
                     return (
                       <div key={row.uid} className={`output-card stripe-${st.state}`}>
@@ -655,7 +676,10 @@ export default function App() {
                           <input
                             type="checkbox"
                             checked={row.enabled}
-                            onChange={(e) => updateRow(row.uid, { enabled: e.target.checked }, true)}
+                            onChange={(e) => {
+                              updateRow(row.uid, { enabled: e.target.checked }, true);
+                              if (e.target.checked && !routedRows.current.has(row.uid)) restartRouting();
+                            }}
                           />
                           <span className={`badge badge-${kind}`}>{badgeLabel(kind)}</span>
                           <select
@@ -669,6 +693,7 @@ export default function App() {
                                   { deviceId: picked.id, deviceName: picked.name },
                                   true
                                 );
+                                restartRouting();
                               }
                             }}
                           >

@@ -133,14 +133,29 @@ fn test_output(device_id: String) -> Result<(), String> {
     run_test_output(device_id)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncTarget {
+    device_id: String,
+    delay_ms: u32,
+}
+
+/// Play the test notes on every output, each after its own delay, and wait until they are done.
 #[tauri::command]
-fn auto_sync_click(device_ids: Vec<String>) -> Result<(), String> {
-    for id in device_ids {
-        std::thread::spawn(move || {
-            let _ = run_test_output(id);
-        });
-    }
-    Ok(())
+async fn auto_sync_click(targets: Vec<SyncTarget>) -> Result<(), String> {
+    blocking(move || {
+        let players: Vec<_> = targets
+            .into_iter()
+            .map(|t| {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(t.delay_ms.min(500).into()));
+                    run_test_output(t.device_id)
+                })
+            })
+            .collect();
+        players.into_iter().try_for_each(|p| p.join().unwrap_or(Ok(())))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -347,6 +362,15 @@ fn copy_diagnostics(app: AppHandle, state: State<'_, RouterState>) -> String {
     )
 }
 
+#[cfg(desktop)]
+fn show_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
@@ -355,10 +379,7 @@ pub fn run() {
     {
         builder = builder
             .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                show_window(app);
             }))
             .plugin(tauri_plugin_autostart::init(
                 MacosLauncher::LaunchAgent,
@@ -394,15 +415,15 @@ pub fn run() {
                 let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&show_i, &toggle_i, &quit_i])?;
 
-                let _tray = TrayIconBuilder::new()
-                    .menu(&menu)
+                let mut tray = TrayIconBuilder::new();
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                tray.menu(&menu)
                     .tooltip("SyncAll")
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
+                            show_window(app);
                         }
                         "toggle" => {
                             let _ = app.emit("tray-toggle-routing", ());
