@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -23,7 +23,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { DevicesView } from "./components/DevicesView";
-import { DEFAULT_CONFIG, findOutput, newOutputRow, useAppStore } from "./store/useAppStore";
+import { DEFAULT_CONFIG, findOutput, findSource, newOutputRow, useAppStore } from "./store/useAppStore";
 import type {
   AppConfig,
   AudioDeviceInfo,
@@ -49,6 +49,9 @@ function textOn(hex: string): string {
 function badgeLabel(kind: DeviceKind): string {
   return kind === "bt" ? "BT" : kind === "ext" ? "EXT" : kind === "int" ? "INT" : "VIRT";
 }
+
+/** Value of the "System default" entry in the source list. */
+const FOLLOW_DEFAULT = "system-default";
 
 export default function App() {
   const {
@@ -83,6 +86,7 @@ export default function App() {
   const [expandedEq, setExpandedEq] = useState<Record<string, boolean>>({});
   const [showOnboarding, setShowOnboarding] = useState<boolean>(false);
   const isAndroid = inventory.osPlatform === "android";
+  const isWindows = inventory.osPlatform === "windows";
 
   // Apply theme & accent CSS variables (before painting, so the wrong theme never flashes)
   useLayoutEffect(() => {
@@ -100,6 +104,9 @@ export default function App() {
     const color = getComputedStyle(root).getPropertyValue("--chrome").trim();
     invoke("set_system_bars", { color, dark: resolved === "dark" }).catch(() => {});
   }, [config.theme, config.accentColor]);
+
+  /** Source of the running session, to notice when the system default moves away from it. */
+  const routedSource = useRef("");
 
   const refreshDevices = useCallback(async () => {
     setRefreshing(true);
@@ -120,7 +127,7 @@ export default function App() {
     async (cfgArg?: AppConfig, invArg?: DeviceInventory) => {
       const cfg = cfgArg ?? useAppStore.getState().config;
       const inv = invArg ?? useAppStore.getState().inventory;
-      const src = inv.sources.find((s) => s.id === cfg.sourceId || s.name === cfg.sourceName);
+      const src = findSource(inv, cfg);
       if (!src) {
         pushToast("warn", "Select a source playback device first.");
         return;
@@ -186,6 +193,7 @@ export default function App() {
         });
         await invoke("set_buffer_preset", { preset: cfg.bufferPreset });
         await invoke("start_routing", { sourceId: src.id, outputs: targets });
+        routedSource.current = src.id;
         setRunning(true);
         const total = copyCount + (directCount > 0 ? 1 : 0);
         setStatusDetail(`Routing to ${total} active output(s)`);
@@ -232,7 +240,7 @@ export default function App() {
       setConfigPath(cfgPath);
 
       const resolvedSource =
-        inv.sources.find((s) => s.id === loadedCfg.sourceId || s.name === loadedCfg.sourceName) ||
+        findSource(inv, loadedCfg) ||
         inv.sources.find((s) => s.id === inv.defaultSourceId) ||
         inv.sources[0];
 
@@ -277,11 +285,21 @@ export default function App() {
       }),
       listen<DeviceInventory>("devices-changed", (ev) => {
         const ids = (inv: DeviceInventory) => inv.outputs.map((o) => o.id).join("|");
-        const changed = ids(ev.payload) !== ids(useAppStore.getState().inventory);
+        const { inventory: before, config: cfg, running: isRunning } = useAppStore.getState();
+        const changed = ids(ev.payload) !== ids(before);
         setInventory(ev.payload);
-        if (!changed) return;
-        pushToast("info", "Audio devices updated");
-        if (ev.payload.osPlatform === "android") restartRouting();
+        if (changed) pushToast("info", "Audio devices updated");
+        // Windows moves its sound to a headset that connects. Capture there from now on, or the
+        // other outputs get silence.
+        const next = findSource(ev.payload, cfg);
+        const moved =
+          ev.payload.osPlatform === "windows" &&
+          cfg.followDefaultSource &&
+          isRunning &&
+          next !== undefined &&
+          next.id !== routedSource.current;
+        if (moved) pushToast("info", `Source is now ${next.name.replace(" [Loopback]", "")}`);
+        if (moved || (changed && ev.payload.osPlatform === "android")) restartRouting();
       }),
       listen("hotkey-toggle-mute", () => {
         const cur = useAppStore.getState().config;
@@ -320,9 +338,12 @@ export default function App() {
   ]);
 
   const selectedSource = useMemo(
-    () => inventory.sources.find((s) => s.id === config.sourceId || s.name === config.sourceName),
-    [inventory.sources, config.sourceId, config.sourceName]
+    () => findSource(inventory, config),
+    [inventory, config]
   );
+
+  const defaultSource = inventory.sources.find((s) => s.id === inventory.defaultSourceId);
+  const followsDefault = isWindows && config.followDefaultSource;
 
   const hasMacVirtualLoopback = useMemo(
     () => inventory.sources.some((s) => s.isVirtualLoopback),
@@ -378,8 +399,8 @@ export default function App() {
       p.name === name
         ? {
             ...p,
-            sourceId: config.sourceId,
-            sourceName: config.sourceName,
+            sourceId: selectedSource?.id ?? config.sourceId,
+            sourceName: selectedSource?.name ?? config.sourceName,
             outputs: config.outputs,
             masterVolume: config.masterVolume,
           }
@@ -546,13 +567,16 @@ export default function App() {
                   <span className="source-label">SOURCE</span>
                   <select
                     className="select"
-                    value={config.sourceId}
+                    value={followsDefault ? FOLLOW_DEFAULT : (selectedSource?.id ?? "")}
                     onChange={async (e) => {
-                      const src = inventory.sources.find((s) => s.id === e.target.value);
+                      const follow = e.target.value === FOLLOW_DEFAULT;
+                      const id = follow ? inventory.defaultSourceId : e.target.value;
+                      const src = inventory.sources.find((s) => s.id === id);
                       const next = {
                         ...config,
                         sourceId: src?.id ?? "",
                         sourceName: src?.name ?? "",
+                        followDefaultSource: follow,
                       };
                       persistConfig(next, true);
                       if (running) {
@@ -561,6 +585,12 @@ export default function App() {
                       }
                     }}
                   >
+                    {isWindows && (
+                      <option value={FOLLOW_DEFAULT}>
+                        System default
+                        {defaultSource && ` (now ${defaultSource.name.replace(" [Loopback]", "")})`}
+                      </option>
+                    )}
                     {inventory.sources.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
@@ -570,16 +600,19 @@ export default function App() {
                   {!config.miniMode && (
                     <button
                       className="btn btn-sm"
-                      onClick={() => {
-                        const def =
-                          inventory.sources.find((s) => s.id === inventory.defaultSourceId) ||
-                          inventory.sources[0];
-                        if (def) {
-                          persistConfig(
-                            { ...config, sourceId: def.id, sourceName: def.name },
-                            true
-                          );
-                        }
+                      onClick={async () => {
+                        const def = defaultSource || inventory.sources[0];
+                        if (!def) return;
+                        persistConfig(
+                          {
+                            ...config,
+                            sourceId: def.id,
+                            sourceName: def.name,
+                            followDefaultSource: true,
+                          },
+                          true
+                        );
+                        if (isWindows && def.id !== routedSource.current) await restartRouting();
                       }}
                     >
                       Use Default

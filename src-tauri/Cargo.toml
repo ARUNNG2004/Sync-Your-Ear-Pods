@@ -1,6 +1,6 @@
 [package]
 name = "sync-your-ear-pods"
-version = "0.2.2"
+version = "0.2.3"
 description = "Multi-headphone and Bluetooth audio router"
 authors = ["Sync Your Ear Pods"]
 edition = "2021"

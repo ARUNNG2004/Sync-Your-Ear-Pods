@@ -79,7 +79,7 @@ The four pages open from the icons on the left, or at the bottom on a phone: arr
 
 1. Open the **Bluetooth & Audio Devices** page. Headsets that are already paired with this PC are in the list: press **Connect** or **Add to router** next to each one.
 2. For a new headset, press **Add Bluetooth device** and put the headset in pairing mode (usually: hold its button until the light blinks). Press **Pair** when it appears. A device that connects is added to the router, the list of outputs on the **Audio Router** page, for you.
-3. Open the **Audio Router** page. Press **Refresh**, then **Use Default** next to **SOURCE**, to pick the device Windows is playing on.
+3. Open the **Audio Router** page. Leave **SOURCE** on **System default**, so SyncAll always copies from the device Windows is playing on.
 4. Press **Add External** to add any wired or USB devices as well.
 5. Press **Start Routing** and play something.
 
@@ -115,7 +115,7 @@ SyncAll uses ALSA on Linux. ALSA usually lists sound cards and general entries s
 
 ### Audio Router
 
-**SOURCE** is the sound that gets copied. On Windows, choose the device your apps are playing on. On Android it is always the phone's own sound. On macOS and Linux the list shows input devices, including your microphone, so choose BlackHole or a monitor source.
+**SOURCE** is the sound that gets copied. On Windows, **System default** follows the device Windows plays on, also when that changes because a headset connects. Choose a device by name only if your apps play on one that is not the default. On Android it is always the phone's own sound. On macOS and Linux the list shows input devices, including your microphone, so choose BlackHole or a monitor source.
 
 Each row under **OUTPUTS** is one device:
 
@@ -133,7 +133,7 @@ Each row under **OUTPUTS** is one device:
 Volume, mute, delay, tone and channel changes apply immediately. While routing is on, press **Refresh** after you:
 
 - add an output, choose another device for one, or turn on one that was off when routing started
-- load a preset or press **Use Default**
+- load a preset
 - reconnect a headset that dropped out (Android does this by itself)
 
 Each row also shows a status:
@@ -210,7 +210,7 @@ Judge by ear. If you hear gaps or crackling, or overruns keep climbing, try the 
 
 Every Bluetooth headset adds its own delay, often 100–300 ms, and two models rarely match. SyncAll cannot measure this, so you set it by ear:
 
-1. Stop routing if it is on. On Windows, make a device that is not one of the headsets, such as the laptop speakers, the Windows sound output. **Sound Settings** on the devices page takes you there. Then press **Refresh** and **Use Default** in SyncAll. When you start routing, every headset is a copy with its own **Delay**. A row marked **Direct** cannot be delayed.
+1. Stop routing if it is on. On Windows, make a device that is not one of the headsets, such as the laptop speakers, the Windows sound output. **Sound Settings** on the devices page takes you there. Then leave **SOURCE** in SyncAll on **System default**. When you start routing, every headset is a copy with its own **Delay**. A row marked **Direct** cannot be delayed.
 2. Start routing and play something with a clear beat.
 3. Listen to two devices together. Raise the **Delay** of the one you hear **first** until they match.
 4. Repeat for the others, always comparing with the slowest device, which stays at 0 ms.
@@ -244,7 +244,8 @@ For video, remember that every copy is later than the picture. Many players have
 | "… did not answer" when connecting | Switch it on or take it out of its case, and disconnect it from the phone it last used. |
 | "Windows has no audio driver ready" | Forget the device with the bin button, then pair it again. |
 | "Your sound already plays there" | The only output is also the source. Add another output, or choose a different source. |
-| The level bar under **SOURCE** stays empty while music plays | The **SOURCE** is not the device your apps play on. On Windows, stop routing, press **Refresh**, then **Use Default**, and start again. On macOS, choose BlackHole both here and as the Mac's sound output. On Linux, choose a monitor source. |
+| The level bar under **SOURCE** stays empty while music plays | The **SOURCE** is not the device your apps play on. On Windows, press **Use Default**. On macOS, choose BlackHole both here and as the Mac's sound output. On Linux, choose a monitor source. |
+| Only one headset plays, though all rows say **Playing** (Windows) | Windows plays directly on that headset, while SyncAll copies from another, silent device. Set **SOURCE** to **System default**. |
 | Sound stutters | Use the **Stable** buffer (Windows and Android), play on fewer Bluetooth headsets, and keep them close to the computer. |
 | **HFP Low Quality** badge | Windows offers only the headset's call output, not its stereo output. Disconnect the headset and connect it again, or turn on its stereo output in the Windows sound settings, then press **Refresh**. |
 | Music sounds like a phone call | An app is using the headset's microphone, which switches it to call mode. Close that app, or choose another microphone in it. |

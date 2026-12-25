@@ -197,14 +197,15 @@ pub fn classify_device(name: &str) -> &'static str {
 #[cfg(not(target_os = "android"))]
 pub fn start_hotplug_watcher(app: AppHandle) {
     thread::spawn(move || {
-        let mut last_ids: Option<Vec<String>> = None;
+        let mut last: Option<(Vec<String>, String)> = None;
         loop {
             if let Ok(inv) = list_devices() {
-                let ids: Vec<String> = inv.outputs.iter().map(|d| d.id.clone()).collect();
-                if last_ids.as_ref().is_some_and(|last| *last != ids) {
+                let ids = inv.outputs.iter().map(|d| d.id.clone()).collect();
+                let now = (ids, inv.default_source_id.clone());
+                if last.as_ref().is_some_and(|last| *last != now) {
                     let _ = app.emit("devices-changed", inv);
                 }
-                last_ids = Some(ids);
+                last = Some(now);
             }
             thread::sleep(Duration::from_secs(3));
         }

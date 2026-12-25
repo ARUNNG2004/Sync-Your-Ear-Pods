@@ -64,6 +64,8 @@ export interface AppConfig {
   schemaVersion: number;
   sourceId: string;
   sourceName: string;
+  /** Windows: capture whatever device the system plays on, also when that changes. */
+  followDefaultSource: boolean;
   outputs: OutputRowConfig[];
   includeInternal: boolean;
   includeVirtual: boolean;

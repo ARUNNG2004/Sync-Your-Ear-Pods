@@ -1,7 +1,7 @@
 use crate::dsp::ChannelMode;
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +56,10 @@ fn default_master_volume() -> f32 {
     100.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_theme() -> String {
     "dark".to_string()
 }
@@ -77,6 +81,9 @@ pub struct AppConfig {
     pub source_id: String,
     #[serde(default)]
     pub source_name: String,
+    /// Windows: capture whatever device the system plays on, also when that changes.
+    #[serde(default = "default_true")]
+    pub follow_default_source: bool,
     #[serde(default)]
     pub outputs: Vec<OutputRowConfig>,
     #[serde(default)]
@@ -149,6 +156,7 @@ impl Default for AppConfig {
             schema_version: CURRENT_SCHEMA_VERSION,
             source_id: String::new(),
             source_name: String::new(),
+            follow_default_source: true,
             outputs: vec![],
             include_internal: false,
             include_virtual: false,
@@ -168,11 +176,15 @@ impl Default for AppConfig {
     }
 }
 
-/// Migrate v1 (`soundsplit_config.json` / `pairo_config.json`) JSON to v2.
+/// Bring the JSON of an older version (also `soundsplit_config.json` / `pairo_config.json`) up to date.
 pub fn migrate_config(raw: &str) -> Result<AppConfig, String> {
     let mut cfg: AppConfig =
         serde_json::from_str(raw).map_err(|e| format!("Parse config error: {e}"))?;
     if cfg.schema_version < CURRENT_SCHEMA_VERSION {
+        // Before v3 the source was always a fixed device. Keep it only for virtual cables, which
+        // are picked on purpose; any other goes silent once the system plays somewhere else.
+        let source = cfg.source_name.trim_end_matches(" [Loopback]");
+        cfg.follow_default_source = crate::audio::classify_device(source) != "virt";
         cfg.schema_version = CURRENT_SCHEMA_VERSION;
         if cfg.presets.is_empty() {
             cfg.presets = default_presets();
@@ -211,5 +223,16 @@ mod tests {
         assert_eq!(migrated.master_volume, 100.0);
         assert_eq!(migrated.outputs[0].delay_ms, 0);
         assert_eq!(migrated.presets.len(), 3);
+    }
+
+    #[test]
+    fn old_configs_follow_the_system_default_unless_the_source_is_virtual() {
+        let follows = |version: u32, name: &str, extra: &str| {
+            let raw = format!(r#"{{"schemaVersion": {version}, "sourceName": "{name}"{extra}}}"#);
+            migrate_config(&raw).unwrap().follow_default_source
+        };
+        assert!(follows(2, "Speakers (Realtek(R) Audio) [Loopback]", ""));
+        assert!(!follows(2, "CABLE Input (VB-Cable) [Loopback]", ""));
+        assert!(!follows(3, "Speakers (Realtek(R) Audio) [Loopback]", r#", "followDefaultSource": false"#));
     }
 }

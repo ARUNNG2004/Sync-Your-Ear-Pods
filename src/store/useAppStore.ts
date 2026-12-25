@@ -11,9 +11,10 @@ import type {
 } from "../types";
 
 export const DEFAULT_CONFIG: AppConfig = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   sourceId: "",
   sourceName: "",
+  followDefaultSource: true,
   outputs: [],
   includeInternal: false,
   includeVirtual: false,
@@ -63,6 +64,22 @@ export function findOutput(
     outputs.find((o) => o.id === row.deviceId) ??
     outputs.find((o) => row.deviceId && o.aliasIds?.includes(row.deviceId)) ??
     outputs.find((o) => row.deviceName && o.name === row.deviceName)
+  );
+}
+
+/** The device to capture: the one Windows plays on, unless the user picked a fixed one. */
+export function findSource(
+  inv: DeviceInventory,
+  cfg: Pick<AppConfig, "sourceId" | "sourceName" | "followDefaultSource">
+): AudioDeviceInfo | undefined {
+  const followed =
+    inv.osPlatform === "windows" && cfg.followDefaultSource
+      ? inv.sources.find((s) => s.id === inv.defaultSourceId)
+      : undefined;
+  return (
+    followed ??
+    inv.sources.find((s) => s.id === cfg.sourceId) ??
+    inv.sources.find((s) => s.name === cfg.sourceName)
   );
 }
 
