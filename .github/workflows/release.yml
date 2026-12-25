@@ -65,7 +65,7 @@ jobs:
           tagName: v__VERSION__
           releaseName: "SyncAll v__VERSION__"
           releaseBody: "Cross-platform SyncAll installers for Windows, macOS, and Linux."
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
 
