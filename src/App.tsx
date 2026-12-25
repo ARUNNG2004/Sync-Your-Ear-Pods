@@ -102,6 +102,7 @@ export default function App() {
 
   /** Rows of the running session. Others need a restart before they can play. */
   const routedRows = useRef(new Set<string>());
+  const lastRetry = useRef(new Map<string, number>());
 
   const refreshDevices = useCallback(async () => {
     setRefreshing(true);
@@ -239,8 +240,13 @@ export default function App() {
       setInventory(inv);
       setConfigPath(cfgPath);
 
+      const savedSource = inv.sources.find(
+        (s) => s.id === loadedCfg.sourceId || s.name === loadedCfg.sourceName
+      );
+      // Older versions saved the Mac's microphone as the source, which echoes on speakers.
+      const usable = inv.osPlatform !== "macos" || savedSource?.isVirtualLoopback;
       const resolvedSource =
-        inv.sources.find((s) => s.id === loadedCfg.sourceId || s.name === loadedCfg.sourceName) ||
+        (usable && savedSource) ||
         inv.sources.find((s) => s.id === inv.defaultSourceId);
 
       const isFirstRun = !loadedCfg.outputs || loadedCfg.outputs.length === 0;
@@ -271,12 +277,22 @@ export default function App() {
         if (useAppStore.getState().running) setLevel(ev.payload);
       }),
       listen<OutputMeterSample[]>("output-meters", (ev) => setMeters(ev.payload)),
-      listen<RouterStatusEvent>("row-status", (ev) =>
-        setRowStatus((prev) => ({
-          ...prev,
-          [ev.payload.rowUid]: { state: ev.payload.state, text: ev.payload.text },
-        }))
-      ),
+      listen<RouterStatusEvent>("row-status", (ev) => {
+        const { rowUid, state, text } = ev.payload;
+        setRowStatus((prev) => ({ ...prev, [rowUid]: { state, text } }));
+        if (text !== "Stream error") return;
+        // The device dropped out. If it is back in a moment, use it again, at most twice a minute.
+        const now = Date.now();
+        if (now - (lastRetry.current.get(rowUid) ?? 0) < 30_000) return;
+        lastRetry.current.set(rowUid, now);
+        window.setTimeout(async () => {
+          if (useAppStore.getState().rowStatus[rowUid]?.text !== "Stream error") return;
+          const inv = await invoke<DeviceInventory>("list_audio_devices").catch(() => null);
+          const s = useAppStore.getState();
+          const row = s.config.outputs.find((o) => o.uid === rowUid);
+          if (inv && row && s.running && findOutput(inv.outputs, row)) restartRouting();
+        }, 4000);
+      }),
       listen<string>("routing-stopped", (ev) => {
         setRunning(false);
         setLevel(0);
@@ -357,6 +373,10 @@ export default function App() {
       await restartRouting();
     } else {
       pushToast("info", "All connected external devices are already in the router");
+      const failed = Object.values(useAppStore.getState().rowStatus).some(
+        (s) => s.state === "error" || s.state === "offline"
+      );
+      if (failed) await restartRouting();
     }
   }, [addOutputs, pushToast, restartRouting]);
 

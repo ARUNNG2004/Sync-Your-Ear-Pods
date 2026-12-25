@@ -29,10 +29,11 @@ start_app() { # $1 = is output C muted?
   sleep 8
   kill -0 "$PID" || { echo "FAIL: the app exited"; cat "$OUT/app.log"; exit 1; }
 }
-stop_app() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+stop_app() { [ -z "$PID" ] || { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }; PID=""; }
 trap stop_app EXIT
+PID=""
 
-value() { sox "$1" -n stat 2>&1 | awk -F: -v key="$2" '$1 ~ key { gsub(/ /, "", $2); print $2; exit }'; }
+value() { sox "$1" -n stat 2>&1 | awk -F: -v key="$2" '$1 ~ key { gsub(/ /, "", $2); v = $2 } END { print v }'; }
 listen_to() { # name, expected (tone|silence)
   play 6 & local player=$!
   sleep 2

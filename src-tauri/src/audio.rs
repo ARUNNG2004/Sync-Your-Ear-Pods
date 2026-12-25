@@ -121,6 +121,42 @@ impl RouterState {
     }
 }
 
+/// Decides how much queued sound to skip, so an output keeps in step with the others.
+///
+/// A queue that never empties is a lasting delay: sound that came in while the device was still
+/// opening, or the slow drift between two clocks.
+struct BacklogTrimmer {
+    rate: u32,
+    lowest: usize,
+    since: Instant,
+}
+
+impl BacklogTrimmer {
+    fn new(rate: u32) -> Self {
+        Self { rate, lowest: usize::MAX, since: Instant::now() }
+    }
+
+    /// Samples (whole stereo frames) to skip when `queued` samples are waiting.
+    fn excess(&mut self, queued: usize, now: Instant) -> usize {
+        let ms = |n: usize| self.rate as usize * 2 * n / 1000;
+        if queued > ms(250) {
+            (self.lowest, self.since) = (usize::MAX, now);
+            return (queued - ms(20)) & !1;
+        }
+        self.lowest = self.lowest.min(queued);
+        if now.duration_since(self.since) < Duration::from_secs(1) {
+            return 0;
+        }
+        let standing = self.lowest;
+        (self.lowest, self.since) = (usize::MAX, now);
+        if standing > ms(30) {
+            (standing - ms(10)) & !1
+        } else {
+            0
+        }
+    }
+}
+
 pub fn classify_device(name: &str) -> &'static str {
     let low = name.to_lowercase();
     let virt_keywords = [
@@ -469,6 +505,9 @@ mod platform {
 
         while running.load(Ordering::SeqCst) {
             if capture_client.read_from_device_to_deque(&mut sample_queue).is_err() {
+                if running.swap(false, Ordering::SeqCst) {
+                    let _ = app.emit("routing-stopped", "The source device stopped");
+                }
                 break;
             }
             if sample_queue.len() >= 8 {
@@ -506,10 +545,6 @@ mod platform {
 
         let _ = audio_client.stop_stream();
     }
-
-    /// 250 ms and 60 ms of stereo audio at 48 kHz.
-    const MAX_BACKLOG: usize = 24_000;
-    const TARGET_BACKLOG: usize = 5_760;
 
     /// Write a block in pieces that fit: WASAPI rejects a write larger than the free space.
     fn write_block(
@@ -604,12 +639,17 @@ mod platform {
             return;
         }
 
+        // Opening a Bluetooth device takes a moment. Routing may have been stopped meanwhile.
+        if !running.load(Ordering::SeqCst) {
+            return;
+        }
         emit_status(&app, &row.uid, "live", "Playing");
         let mut last_state = ("live".to_string(), "Playing".to_string());
         let mut delay_line = DelayLine::new(chosen_rate, 550);
         let mut eq = ToneEq::new(chosen_rate);
         let mut resampler = StereoResampler::new(48000, chosen_rate);
         let mut underruns: u32 = 0;
+        let mut trimmer = BacklogTrimmer::new(48000);
         // Whether the device had sound to play the last time we looked.
         let mut fed = false;
         let mut peak_hold: f32 = 0.0;
@@ -648,9 +688,9 @@ mod platform {
 
             // Every device runs on its own clock. Drop the backlog of a slow one before the delay
             // becomes audible.
-            let backlog = cons.occupied_len();
-            if backlog > MAX_BACKLOG {
-                cons.skip((backlog - TARGET_BACKLOG) & !1);
+            let excess = trimmer.excess(cons.occupied_len(), Instant::now());
+            if excess > 0 {
+                cons.skip(excess);
                 overruns.fetch_add(1, Ordering::Relaxed);
             }
 
@@ -798,7 +838,22 @@ pub use platform::{list_devices, start_routing, stop_routing, test_output};
 
 #[cfg(test)]
 mod tests {
-    use super::classify_device;
+    use super::{classify_device, BacklogTrimmer};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn skips_only_a_lasting_backlog() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut t = BacklogTrimmer { rate: 48_000, lowest: usize::MAX, since: start };
+        // 96 samples are 1 ms. A queue that empties now and then is fine.
+        assert_eq!([t.excess(9_600, at(100)), t.excess(0, at(600)), t.excess(9_600, at(1100))], [0; 3]);
+        // 100 ms that never drain go down to 10 ms.
+        assert_eq!(t.excess(9_600, at(1600)), 0);
+        assert_eq!(t.excess(9_800, at(2200)), 9_600 - 960);
+        // More than 250 ms is dropped at once.
+        assert_eq!(t.excess(48_000, at(2300)), 48_000 - 1_920);
+    }
 
     #[test]
     fn tells_built_in_speakers_from_screens() {

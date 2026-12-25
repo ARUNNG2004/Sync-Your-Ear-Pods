@@ -219,11 +219,6 @@ fn test_notes(rate: u32) -> Vec<f32> {
     samples
 }
 
-/// 250 ms and 60 ms of stereo sound.
-fn backlog_limits(rate: u32) -> (usize, usize) {
-    (rate as usize / 2, rate as usize * 12 / 100)
-}
-
 fn run_output<S: Sink>(
     session: &Session,
     row: &OutputRowConfig,
@@ -233,14 +228,15 @@ fn run_output<S: Sink>(
 ) {
     let mut sink = match sink {
         Ok(sink) => sink,
-        Err((state, text)) => return session.status(&row.uid, state, text),
+        Err((state, text)) if session.active() => return session.status(&row.uid, state, text),
+        Err(_) => return,
     };
     let rate = sink.rate();
     let mut resampler = StereoResampler::new(source_rate, rate);
     let mut delay_line = DelayLine::new(rate, 550);
     let mut eq = ToneEq::new(rate);
     let mut scratch = vec![0.0_f32; 2048];
-    let (max_backlog, target_backlog) = backlog_limits(source_rate);
+    let mut trimmer = BacklogTrimmer::new(source_rate);
     let mut overruns = 0_u32;
     let mut peak = 0.0_f32;
     let mut last_meter = Instant::now();
@@ -269,9 +265,9 @@ fn run_output<S: Sink>(
 
         // Every device runs on its own clock. Drop the backlog of a slow one before the delay
         // becomes audible.
-        let backlog = cons.occupied_len();
-        if backlog > max_backlog {
-            cons.skip((backlog - target_backlog) & !1);
+        let excess = trimmer.excess(cons.occupied_len(), Instant::now());
+        if excess > 0 {
+            cons.skip(excess);
             overruns = overruns.saturating_add(1);
         }
         let n = cons.occupied_len().min(scratch.len()) & !1;
@@ -359,13 +355,27 @@ mod native {
         }
     }
 
+    /// Two headsets of the same model share one name. Number the later ones, so each has its own id.
+    fn named(
+        devices: Result<impl Iterator<Item = cpal::Device>, cpal::DevicesError>,
+    ) -> Vec<(String, cpal::Device)> {
+        let mut seen = HashMap::<String, u32>::new();
+        let mut all = Vec::new();
+        for device in devices.into_iter().flatten() {
+            let Ok(name) = device.name() else { continue };
+            let count = seen.entry(name.clone()).or_default();
+            *count += 1;
+            all.push((if *count > 1 { format!("{name} ({count})") } else { name }, device));
+        }
+        all
+    }
+
     pub fn list_devices() -> DeviceInventory {
         let host = cpal::default_host();
         let default_out = host.default_output_device().and_then(|d| d.name().ok());
 
         let mut sources: Vec<AudioDeviceInfo> = Vec::new();
-        for dev in host.input_devices().into_iter().flatten() {
-            let Ok(name) = dev.name() else { continue };
+        for (name, dev) in named(host.input_devices()) {
             let mut info = describe(name, dev.default_input_config().ok());
             info.is_virtual_loopback = is_loopback(&info.id);
             if info.is_virtual_loopback && cfg!(target_os = "macos") {
@@ -384,8 +394,7 @@ mod native {
         };
 
         let mut outputs: Vec<AudioDeviceInfo> = Vec::new();
-        for dev in host.output_devices().into_iter().flatten() {
-            let Ok(name) = dev.name() else { continue };
+        for (name, dev) in named(host.output_devices()) {
             let mut info = describe(name, dev.default_output_config().ok());
             info.is_default = Some(&info.id) == default_out.as_ref();
             outputs.push(info);
@@ -400,7 +409,8 @@ mod native {
     }
 
     fn find_input(id: &str) -> Option<cpal::Device> {
-        cpal::default_host().input_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == id))
+        let devices = named(cpal::default_host().input_devices());
+        devices.into_iter().find(|(name, _)| name == id).map(|(_, device)| device)
     }
 
     pub fn source_rate(id: &str) -> u32 {
@@ -440,10 +450,12 @@ mod native {
         }
         while session.active() {
             if failed.load(Ordering::SeqCst) {
-                return session.fail("The source device stopped");
+                session.fail("The source device stopped");
             }
             thread::sleep(Duration::from_millis(50));
         }
+        // On macOS cpal keeps a stream running after it is dropped.
+        let _ = stream.pause();
     }
 
     #[derive(Default)]
@@ -455,7 +467,7 @@ mod native {
     }
 
     pub struct CpalSink {
-        _stream: cpal::Stream,
+        stream: cpal::Stream,
         prod: ringbuf::HeapProd<f32>,
         shared: Arc<Shared>,
         rate: u32,
@@ -463,10 +475,9 @@ mod native {
 
     impl CpalSink {
         pub fn open(id: &str, buffer_ms: u32) -> Result<Self, OpenError> {
-            let dev = cpal::default_host()
-                .output_devices()
-                .ok()
-                .and_then(|mut all| all.find(|d| d.name().is_ok_and(|n| n == id)))
+            let (_, dev) = named(cpal::default_host().output_devices())
+                .into_iter()
+                .find(|(name, _)| name == id)
                 .ok_or(("offline", "Offline"))?;
             let cfg = dev.default_output_config().map_err(|_| ("error", "Init failed"))?;
             let rate = cfg.sample_rate().0;
@@ -510,7 +521,14 @@ mod native {
                 )
                 .map_err(|_| ("error", "Open failed"))?;
             stream.play().map_err(|_| ("error", "Start failed"))?;
-            Ok(Self { _stream: stream, prod, shared, rate })
+            Ok(Self { stream, prod, shared, rate })
+        }
+    }
+
+    impl Drop for CpalSink {
+        fn drop(&mut self) {
+            // On macOS cpal keeps a stream running after it is dropped.
+            let _ = self.stream.pause();
         }
     }
 
