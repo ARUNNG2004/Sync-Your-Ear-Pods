@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
-  BluetoothDeviceEntry,
+  AudioDeviceInfo,
   DeviceInventory,
   OutputMeterSample,
   OutputRowConfig,
@@ -33,11 +33,37 @@ export const DEFAULT_CONFIG: AppConfig = {
     { name: "Party", sourceId: "", sourceName: "", outputs: [], masterVolume: 120 },
     { name: "Night", sourceId: "", sourceName: "", outputs: [], masterVolume: 65 },
   ],
-  pairedDevices: [],
 };
 
 export function makeUid(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function newOutputRow(device?: AudioDeviceInfo): OutputRowConfig {
+  return {
+    uid: makeUid(),
+    deviceId: device?.id ?? "",
+    deviceName: device?.name ?? "",
+    enabled: true,
+    volume: 100,
+    muted: false,
+    delayMs: 0,
+    bassDb: 0,
+    trebleDb: 0,
+    channelMode: "stereo",
+  };
+}
+
+/** Find the connected device of a saved row. Ids win: two headsets can share a name. */
+export function findOutput(
+  outputs: AudioDeviceInfo[],
+  row: Pick<OutputRowConfig, "deviceId" | "deviceName">
+): AudioDeviceInfo | undefined {
+  return (
+    outputs.find((o) => o.id === row.deviceId) ??
+    outputs.find((o) => row.deviceId && o.aliasIds?.includes(row.deviceId)) ??
+    outputs.find((o) => row.deviceName && o.name === row.deviceName)
+  );
 }
 
 interface AppStore {
@@ -49,8 +75,6 @@ interface AppStore {
   level: number;
   rowStatus: Record<string, RowRuntimeStatus>;
   meters: Record<string, OutputMeterSample>;
-  btDevices: BluetoothDeviceEntry[];
-  btScanning: boolean;
   statusDetail: string;
   savedLabel: string;
   toasts: ToastMessage[];
@@ -62,14 +86,14 @@ interface AppStore {
   setLevel: (l: number) => void;
   setRowStatus: (fn: (prev: Record<string, RowRuntimeStatus>) => Record<string, RowRuntimeStatus>) => void;
   setMeters: (samples: OutputMeterSample[]) => void;
-  setBtDevices: (list: BluetoothDeviceEntry[]) => void;
-  setBtScanning: (b: boolean) => void;
   setStatusDetail: (s: string) => void;
   setSavedLabel: (s: string) => void;
   pushToast: (kind: ToastMessage["kind"], text: string) => void;
   dismissToast: (id: string) => void;
   persistConfig: (next: AppConfig, immediate?: boolean) => void;
   addOutputRow: () => void;
+  /** Add devices that are not in the router yet. Returns how many were added. */
+  addOutputs: (devices: AudioDeviceInfo[]) => number;
   updateRow: (uid: string, patch: Partial<OutputRowConfig>, immediate?: boolean) => void;
   removeRow: (uid: string) => void;
 }
@@ -85,8 +109,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
   level: 0,
   rowStatus: {},
   meters: {},
-  btDevices: [],
-  btScanning: false,
   statusDetail: "Ready",
   savedLabel: "Config ready",
   toasts: [],
@@ -106,8 +128,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return { meters: next };
     }),
-  setBtDevices: (btDevices) => set({ btDevices }),
-  setBtScanning: (btScanning) => set({ btScanning }),
   setStatusDetail: (statusDetail) => set({ statusDetail }),
   setSavedLabel: (savedLabel) => set({ savedLabel }),
 
@@ -141,19 +161,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   addOutputRow: () => {
     const { config, persistConfig } = get();
-    const row: OutputRowConfig = {
-      uid: makeUid(),
-      deviceId: "",
-      deviceName: "",
-      enabled: true,
-      volume: 100,
-      muted: false,
-      delayMs: 0,
-      bassDb: 0,
-      trebleDb: 0,
-      channelMode: "stereo",
-    };
-    persistConfig({ ...config, outputs: [...config.outputs, row] }, true);
+    persistConfig({ ...config, outputs: [...config.outputs, newOutputRow()] }, true);
+  },
+
+  addOutputs: (devices) => {
+    const { config, inventory, persistConfig } = get();
+    const inRouter = new Set(config.outputs.map((row) => findOutput(inventory.outputs, row)?.id));
+    const missing = devices.filter((d) => !inRouter.has(d.id));
+    if (missing.length > 0) {
+      const chosen = config.outputs.filter((row) => row.deviceId || row.deviceName);
+      const added = missing.map((d) => newOutputRow(d));
+      persistConfig({ ...config, outputs: [...chosen, ...added] }, true);
+    }
+    return missing.length;
   },
 
   updateRow: (uid, patch, immediate = false) => {

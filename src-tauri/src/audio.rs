@@ -1,3 +1,6 @@
+// On Android the audio engine lives in the Kotlin plugin, so most of these go unused there.
+#![cfg_attr(target_os = "android", allow(unused_imports, dead_code))]
+
 use crate::config::{BufferPreset, OutputRowConfig};
 use crate::dsp::{apply_channel_mode, soft_clip, ChannelMode, DelayLine, StereoResampler, ToneEq};
 use ringbuf::{
@@ -25,6 +28,9 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
     pub is_hfp: bool,
     pub is_virtual_loopback: bool,
+    /// Other ids of the same physical device, so saved rows that used them still resolve.
+    #[serde(default)]
+    pub alias_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,7 +62,8 @@ pub struct OutputMeterSample {
     pub latency_ms: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutputParams {
     pub enabled: bool,
     pub volume: f32,
@@ -68,7 +75,9 @@ pub struct OutputParams {
 }
 
 pub struct RouterState {
-    pub running: Arc<AtomicBool>,
+    /// Flag of the current routing session. Each session gets its own, so threads of the last one
+    /// cannot mistake a quick restart for "keep going".
+    running: Mutex<Arc<AtomicBool>>,
     pub master_volume: Arc<AtomicU32>, // stored as f32::to_bits
     pub master_muted: Arc<AtomicBool>,
     pub buffer_preset: Arc<Mutex<BufferPreset>>,
@@ -79,7 +88,7 @@ pub struct RouterState {
 impl Default for RouterState {
     fn default() -> Self {
         Self {
-            running: Arc::new(AtomicBool::new(false)),
+            running: Mutex::new(Arc::new(AtomicBool::new(false))),
             master_volume: Arc::new(AtomicU32::new(100.0_f32.to_bits())),
             master_muted: Arc::new(AtomicBool::new(false)),
             buffer_preset: Arc::new(Mutex::new(BufferPreset::Balanced)),
@@ -90,6 +99,18 @@ impl Default for RouterState {
 }
 
 impl RouterState {
+    /// End the current session, if any, and return the flag of a new one.
+    fn begin_session(&self) -> Arc<AtomicBool> {
+        self.end_session();
+        let session = Arc::new(AtomicBool::new(true));
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = session.clone();
+        session
+    }
+
+    fn end_session(&self) {
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).store(false, Ordering::SeqCst);
+    }
+
     pub fn log(&self, msg: &str) {
         if let Ok(mut logs) = self.log_lines.lock() {
             if logs.len() > 300 {
@@ -172,23 +193,20 @@ pub fn classify_device(name: &str) -> &'static str {
     "ext"
 }
 
+/// Android reports device changes by itself, see `mobile.rs`.
+#[cfg(not(target_os = "android"))]
 pub fn start_hotplug_watcher(app: AppHandle) {
     thread::spawn(move || {
-        let mut last_sig = String::new();
+        let mut last_ids: Option<Vec<String>> = None;
         loop {
-            thread::sleep(Duration::from_secs(3));
             if let Ok(inv) = list_devices() {
-                let sig = inv
-                    .outputs
-                    .iter()
-                    .map(|d| d.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join("|");
-                if !last_sig.is_empty() && sig != last_sig {
+                let ids: Vec<String> = inv.outputs.iter().map(|d| d.id.clone()).collect();
+                if last_ids.as_ref().is_some_and(|last| *last != ids) {
                     let _ = app.emit("devices-changed", inv);
                 }
-                last_sig = sig;
+                last_ids = Some(ids);
             }
+            thread::sleep(Duration::from_secs(3));
         }
     });
 }
@@ -198,8 +216,8 @@ mod platform {
     use super::*;
     use std::collections::VecDeque;
     use wasapi::{
-        get_default_device, initialize_mta, Device, DeviceCollection, Direction, SampleType,
-        ShareMode, WaveFormat,
+        get_default_device, initialize_mta, AudioClient, AudioRenderClient, Device,
+        DeviceCollection, Direction, SampleType, ShareMode, WaveFormat,
     };
 
     fn find_render_device_by_id(id: &str) -> Result<Device, String> {
@@ -227,6 +245,7 @@ mod platform {
             DeviceCollection::new(&Direction::Render).map_err(|e| format!("{e:?}"))?;
         let count = collection.get_nbr_devices().map_err(|e| format!("{e:?}"))?;
 
+        let endpoints = crate::bluetooth::endpoints().unwrap_or_default();
         let mut sources = Vec::new();
         let mut outputs = Vec::new();
 
@@ -247,9 +266,23 @@ mod platform {
                 .unwrap_or((48000, 2));
 
             let is_default = id == default_id;
-            let kind = classify_device(&name).to_string();
-            let is_hfp = (channels == 1 && sample_rate <= 16000)
-                || name.to_lowercase().contains("hands-free");
+            let endpoint = endpoints.iter().find(|e| e.id == id);
+            // One headset can offer a stereo and a hands-free output. Offer only the stereo one.
+            let same_headset = |e: &&crate::devices::EndpointNode| {
+                e.active && e.id != id && e.container == endpoint.and_then(|me| me.container.clone())
+            };
+            let is_bluetooth = endpoint.is_some_and(|e| e.bluetooth);
+            let hands_free = endpoint.is_some_and(|e| e.hands_free);
+            if hands_free && endpoints.iter().filter(same_headset).any(|e| !e.hands_free) {
+                continue;
+            }
+            let alias_ids: Vec<String> = if is_bluetooth {
+                endpoints.iter().filter(same_headset).map(|e| e.id.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            let kind = if is_bluetooth { "bt" } else { classify_device(&name) }.to_string();
+            let is_hfp = hands_free || (channels == 1 && sample_rate <= 16000);
 
             sources.push(AudioDeviceInfo {
                 id: id.clone(),
@@ -260,6 +293,7 @@ mod platform {
                 is_default,
                 is_hfp,
                 is_virtual_loopback: false,
+                alias_ids: alias_ids.clone(),
             });
             outputs.push(AudioDeviceInfo {
                 id,
@@ -270,6 +304,7 @@ mod platform {
                 is_default,
                 is_hfp,
                 is_virtual_loopback: false,
+                alias_ids,
             });
         }
 
@@ -298,8 +333,7 @@ mod platform {
         source_id: String,
         outputs: Vec<OutputRowConfig>,
     ) -> Result<(), String> {
-        stop_routing(state);
-        state.running.store(true, Ordering::SeqCst);
+        let running = state.begin_session();
         let buffer_hns = state
             .buffer_preset
             .lock()
@@ -336,7 +370,7 @@ mod platform {
             producers.push((row.uid.clone(), prod, overruns.clone()));
 
             let app_w = app.clone();
-            let running_w = state.running.clone();
+            let running_w = running.clone();
             let params_w = state.params.clone();
             let master_vol = state.master_volume.clone();
             let master_mute = state.master_muted.clone();
@@ -359,7 +393,7 @@ mod platform {
         }
 
         let app_c = app.clone();
-        let running_c = state.running.clone();
+        let running_c = running.clone();
         let meters_c = meter_map.clone();
         thread::spawn(move || {
             run_capture_loop(app_c, running_c, meters_c, source_id, producers);
@@ -369,7 +403,7 @@ mod platform {
     }
 
     pub fn stop_routing(state: &RouterState) {
-        state.running.store(false, Ordering::SeqCst);
+        state.end_session();
     }
 
     fn run_capture_loop(
@@ -462,6 +496,32 @@ mod platform {
         }
 
         let _ = audio_client.stop_stream();
+    }
+
+    /// 250 ms and 60 ms of stereo audio at 48 kHz.
+    const MAX_BACKLOG: usize = 24_000;
+    const TARGET_BACKLOG: usize = 5_760;
+
+    /// Write a block in pieces that fit: WASAPI rejects a write larger than the free space.
+    fn write_block(
+        audio_client: &AudioClient,
+        render_client: &AudioRenderClient,
+        running: &AtomicBool,
+        block: &[f32],
+    ) -> Result<(), wasapi::WasapiError> {
+        let mut rest = block;
+        while rest.len() >= 2 && running.load(Ordering::SeqCst) {
+            let space = audio_client.get_available_space_in_frames()? as usize * 2;
+            if space == 0 {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let (now, later) = rest.split_at(space.min(rest.len()));
+            let bytes: Vec<u8> = now.iter().flat_map(|s| s.to_le_bytes()).collect();
+            render_client.write_to_device(now.len() / 2, &bytes, None)?;
+            rest = later;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,6 +635,14 @@ mod platform {
                 last_state = next_status;
             }
 
+            // Every device runs on its own clock. Drop the backlog of a slow one before the delay
+            // becomes audible.
+            let backlog = cons.occupied_len();
+            if backlog > MAX_BACKLOG {
+                cons.skip((backlog - TARGET_BACKLOG) & !1);
+                overruns.fetch_add(1, Ordering::Relaxed);
+            }
+
             let available_in = cons.occupied_len();
             if available_in < 256 {
                 if cur_params.enabled && !cur_params.muted && !m_muted {
@@ -638,12 +706,7 @@ mod platform {
                 last_meter = Instant::now();
             }
 
-            let mut byte_buf = Vec::with_capacity(block.len() * 4);
-            for &s in &block {
-                byte_buf.extend_from_slice(&s.to_le_bytes());
-            }
-            let frames = block.len() / 2;
-            if render_client.write_to_device(frames, &byte_buf, None).is_err() {
+            if write_block(&audio_client, &render_client, &running, &block).is_err() {
                 emit_status(&app, &row.uid, "error", "Stream error");
                 break;
             }
@@ -703,7 +766,10 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "android")]
+use crate::mobile as platform;
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 mod platform {
     use super::*;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -755,6 +821,7 @@ mod platform {
                     is_default,
                     is_hfp: channels == 1 && sample_rate <= 16000,
                     is_virtual_loopback,
+                    alias_ids: Vec::new(),
                 });
             }
         }
@@ -775,6 +842,7 @@ mod platform {
                     is_default: name == default_out_name,
                     is_hfp: channels == 1 && sample_rate <= 16000,
                     is_virtual_loopback: false,
+                    alias_ids: Vec::new(),
                 });
             }
         }
@@ -816,8 +884,7 @@ mod platform {
         source_id: String,
         outputs: Vec<OutputRowConfig>,
     ) -> Result<(), String> {
-        stop_routing(state);
-        state.running.store(true, Ordering::SeqCst);
+        let running = state.begin_session();
         {
             let mut map = state.params.lock().map_err(|_| "Lock poisoned")?;
             map.clear();
@@ -852,7 +919,7 @@ mod platform {
             let (prod, cons) = rb.split();
             producers.push(prod);
             let app_w = app.clone();
-            let running_w = state.running.clone();
+            let running_w = running.clone();
             let params_w = state.params.clone();
             let master_vol = state.master_volume.clone();
             let master_mute = state.master_muted.clone();
@@ -871,13 +938,13 @@ mod platform {
         }
 
         let app_c = app.clone();
-        let running_c = state.running.clone();
+        let running_c = running.clone();
         thread::spawn(move || run_cpal_capture(app_c, running_c, source_id, producers));
         Ok(())
     }
 
     pub fn stop_routing(state: &RouterState) {
-        state.running.store(false, Ordering::SeqCst);
+        state.end_session();
     }
 
     fn run_cpal_capture(

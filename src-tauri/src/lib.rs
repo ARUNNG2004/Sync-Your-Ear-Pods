@@ -1,20 +1,26 @@
 mod audio;
+mod bluetooth;
 mod config;
+mod devices;
 mod dsp;
-mod scanner;
+#[cfg(target_os = "android")]
+mod mobile;
+mod os_settings;
 
 use audio::{
-    list_devices, start_hotplug_watcher, start_routing as start_audio_routing,
-    stop_routing as stop_audio_routing, test_output as run_test_output, DeviceInventory,
-    OutputParams, RouterState,
+    list_devices, start_routing as start_audio_routing, stop_routing as stop_audio_routing,
+    test_output as run_test_output, DeviceInventory, OutputParams, RouterState,
 };
+use bluetooth::{BluetoothEvent, EventSink};
 use config::{migrate_config, AppConfig, BufferPreset, OutputRowConfig};
+use devices::{DeviceEntry, DeviceSnapshot};
 use dsp::ChannelMode;
-use scanner::{BluetoothDeviceEntry, DeviceScanner, OsDeviceScanner};
 use std::fs;
 use std::path::PathBuf;
+#[cfg(desktop)]
 use std::process::Command;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 #[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem},
@@ -35,32 +41,43 @@ fn config_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("sync_your_ear_pods_config.json"))
 }
 
-#[tauri::command]
+// Device calls can take a while, so they run off the UI thread: `(async)` for quick ones,
+// `blocking` for those that wait on a device or the user.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
 fn list_audio_devices() -> Result<DeviceInventory, String> {
     list_devices()
 }
 
 #[tauri::command]
-fn start_routing(
+async fn start_routing(
     app: AppHandle,
-    state: State<'_, RouterState>,
     source_id: String,
     outputs: Vec<OutputRowConfig>,
 ) -> Result<(), String> {
-    state.log(&format!(
-        "Start routing: src={source_id}, outputs={}",
-        outputs.len()
-    ));
-    start_audio_routing(app, &state, source_id, outputs)
+    blocking(move || {
+        let state = app.state::<RouterState>();
+        state.log(&format!(
+            "Start routing: src={source_id}, outputs={}",
+            outputs.len()
+        ));
+        start_audio_routing(app.clone(), &state, source_id, outputs)
+    })
+    .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_routing(state: State<'_, RouterState>) {
     state.log("Stop routing");
     stop_audio_routing(&state);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 fn update_output_params(
     state: State<'_, RouterState>,
@@ -73,23 +90,22 @@ fn update_output_params(
     treble_db: f32,
     channel_mode: ChannelMode,
 ) -> Result<(), String> {
-    let mut map = state.params.lock().map_err(|_| "Lock poisoned")?;
-    map.insert(
-        row_uid,
-        OutputParams {
-            enabled,
-            volume,
-            muted,
-            delay_ms,
-            bass_db,
-            treble_db,
-            channel_mode,
-        },
-    );
+    let params = OutputParams {
+        enabled,
+        volume,
+        muted,
+        delay_ms,
+        bass_db,
+        treble_db,
+        channel_mode,
+    };
+    #[cfg(target_os = "android")]
+    mobile::update_output(&row_uid, &params)?;
+    state.params.lock().map_err(|_| "Lock poisoned")?.insert(row_uid, params);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_master_params(
     state: State<'_, RouterState>,
     volume: f32,
@@ -99,6 +115,8 @@ fn set_master_params(
         .master_volume
         .store(volume.to_bits(), Ordering::Relaxed);
     state.master_muted.store(muted, Ordering::Relaxed);
+    #[cfg(target_os = "android")]
+    mobile::update_master(volume, muted)?;
     Ok(())
 }
 
@@ -110,12 +128,9 @@ fn set_buffer_preset(state: State<'_, RouterState>, preset: BufferPreset) -> Res
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn test_output(device_id: String) -> Result<(), String> {
-    std::thread::spawn(move || {
-        let _ = run_test_output(device_id);
-    });
-    Ok(())
+    run_test_output(device_id)
 }
 
 #[tauri::command]
@@ -194,19 +209,69 @@ fn open_config_folder(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn scan_bluetooth_devices() -> Vec<BluetoothDeviceEntry> {
-    OsDeviceScanner.scan()
+fn bluetooth_events(app: &AppHandle) -> EventSink {
+    let app = app.clone();
+    Arc::new(move |event| {
+        let _ = match event {
+            BluetoothEvent::Discovery(update) => app.emit("bluetooth-discovery", update),
+            BluetoothEvent::PairingRequest(request) => app.emit("bluetooth-pairing", request),
+        };
+    })
 }
 
 #[tauri::command]
+async fn list_known_devices() -> Result<DeviceSnapshot, String> {
+    blocking(bluetooth::snapshot).await
+}
+
+#[tauri::command]
+async fn enable_bluetooth() -> Result<(), String> {
+    blocking(bluetooth::enable_radio).await
+}
+
+#[tauri::command]
+async fn start_bluetooth_discovery(app: AppHandle) -> Result<(), String> {
+    blocking(move || bluetooth::start_discovery(bluetooth_events(&app))).await
+}
+
+#[tauri::command(async)]
+fn stop_bluetooth_discovery() {
+    bluetooth::stop_discovery();
+}
+
+#[tauri::command]
+async fn pair_bluetooth_device(app: AppHandle, id: String) -> Result<DeviceEntry, String> {
+    blocking(move || bluetooth::pair(&id, bluetooth_events(&app))).await
+}
+
+#[tauri::command(async)]
+fn answer_bluetooth_pairing(accept: bool, pin: String) {
+    bluetooth::answer_pairing(accept, pin);
+}
+
+#[tauri::command]
+async fn connect_bluetooth_device(id: String) -> Result<(), String> {
+    blocking(move || bluetooth::connect(&id)).await
+}
+
+#[tauri::command]
+async fn disconnect_bluetooth_device(id: String) -> Result<(), String> {
+    blocking(move || bluetooth::disconnect(&id)).await
+}
+
+#[tauri::command]
+async fn remove_bluetooth_device(id: String) -> Result<(), String> {
+    blocking(move || bluetooth::remove(&id)).await
+}
+
+#[tauri::command(async)]
 fn open_bluetooth_settings() -> Result<(), String> {
-    OsDeviceScanner.open_bluetooth_settings()
+    os_settings::open_bluetooth()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_sound_settings() -> Result<(), String> {
-    OsDeviceScanner.open_sound_settings()
+    os_settings::open_sound()
 }
 
 #[tauri::command]
@@ -226,7 +291,21 @@ fn open_external_url(url: String) -> Result<(), String> {
         .arg(&url)
         .spawn()
         .map_err(|e| e.to_string())?;
+    #[cfg(mobile)]
+    let _ = url;
     Ok(())
+}
+
+/// Match the phone's status and navigation bars to the app theme. Desktop has none.
+#[tauri::command(async)]
+fn set_system_bars(color: String, dark: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    return mobile::set_system_bars(&color, dark);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (color, dark);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -246,7 +325,7 @@ fn set_mini_mode(app: AppHandle, mini: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn copy_diagnostics(app: AppHandle, state: State<'_, RouterState>) -> String {
     let inv = list_devices().ok();
     let logs = state
@@ -258,7 +337,8 @@ fn copy_diagnostics(app: AppHandle, state: State<'_, RouterState>) -> String {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     format!(
-        "SyncAll v0.2.0\nOS: {}\nConfig: {}\nSources: {}\nOutputs: {}\n\nRecent Logs:\n{}",
+        "SyncAll v{}\nOS: {}\nConfig: {}\nSources: {}\nOutputs: {}\n\nRecent Logs:\n{}",
+        env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         cfg_path,
         inv.as_ref().map(|i| i.sources.len()).unwrap_or(0),
@@ -293,6 +373,11 @@ pub fn run() {
                     })
                     .build(),
             );
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.plugin(mobile::init());
     }
 
     builder
@@ -330,7 +415,10 @@ pub fn run() {
                     .build(app)?;
             }
 
-            start_hotplug_watcher(app.handle().clone());
+            #[cfg(target_os = "android")]
+            let _ = app;
+            #[cfg(not(target_os = "android"))]
+            audio::start_hotplug_watcher(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -347,11 +435,20 @@ pub fn run() {
             reset_config,
             get_config_path,
             open_config_folder,
-            scan_bluetooth_devices,
+            list_known_devices,
+            enable_bluetooth,
+            start_bluetooth_discovery,
+            stop_bluetooth_discovery,
+            pair_bluetooth_device,
+            answer_bluetooth_pairing,
+            connect_bluetooth_device,
+            disconnect_bluetooth_device,
+            remove_bluetooth_device,
             open_bluetooth_settings,
             open_sound_settings,
             open_external_url,
             set_mini_mode,
+            set_system_bars,
             copy_diagnostics,
         ])
         .run(tauri::generate_context!())

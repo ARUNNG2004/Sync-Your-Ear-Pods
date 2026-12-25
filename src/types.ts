@@ -11,6 +11,8 @@ export interface AudioDeviceInfo {
   isDefault: boolean;
   isHfp: boolean;
   isVirtualLoopback: boolean;
+  /** Other ids of the same physical device. */
+  aliasIds?: string[];
 }
 
 export interface DeviceInventory {
@@ -58,17 +60,6 @@ export interface OutputMeterSample {
   latencyMs: number;
 }
 
-export type PairedDeviceType = "windows" | "mac" | "linux" | "other";
-export type PairedConnectionStatus = "connecting" | "connected" | "failed";
-
-export interface PairedDevice {
-  id: string;
-  name: string;
-  deviceType: PairedDeviceType;
-  pairingCode: string;
-  status: PairedConnectionStatus;
-}
-
 export interface AppConfig {
   schemaVersion: number;
   sourceId: string;
@@ -88,13 +79,49 @@ export interface AppConfig {
   miniMode: boolean;
   activeView: "router" | "bluetooth" | "health" | "settings";
   presets: PresetProfile[];
-  pairedDevices: PairedDevice[];
 }
 
-export interface BluetoothDeviceEntry {
+export type DeviceType = "headphones" | "speaker" | "tv" | "phone" | "computer" | "other";
+export type Transport = "bluetooth" | "wired" | "builtIn" | "virtual";
+export type RadioState = "on" | "off" | "missing" | "needsPermission" | "unknown";
+
+/** One physical device that is paired, plugged in or built in. */
+export interface DeviceEntry {
+  id: string;
   name: string;
-  category: string;
+  deviceType: DeviceType;
+  transport: Transport;
   connected: boolean;
+  canPlay: boolean;
+  /** Router output to play through; null until the device is ready for audio. */
+  outputId: string | null;
+}
+
+export interface DeviceSnapshot {
+  radio: RadioState;
+  canPair: boolean;
+  canConnect: boolean;
+  devices: DeviceEntry[];
+}
+
+/** A nearby device that is not paired yet. */
+export interface FoundDevice {
+  id: string;
+  address: string;
+  name: string;
+  deviceType: DeviceType;
+  canPlay: boolean;
+}
+
+export interface DiscoveryUpdate {
+  scanning: boolean;
+  devices: FoundDevice[];
+}
+
+export interface PairingRequest {
+  name: string;
+  kind: "confirm" | "enter" | "display";
+  pin: string;
 }
 
 export interface RouterStatusEvent {

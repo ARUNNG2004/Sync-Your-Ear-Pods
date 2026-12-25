@@ -114,7 +114,10 @@ jobs:
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
           NDK_HOME: /usr/local/lib/android/sdk/ndk/26.3.11579264
-        run: npx tauri android init
+        run: |
+          npx tauri android init
+          # The generated project comes with Tauri's logo.
+          cp -r src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
 
       - name: Build Android APK
         env:
@@ -122,17 +125,39 @@ jobs:
           NDK_HOME: /usr/local/lib/android/sdk/ndk/26.3.11579264
         run: npm run tauri android build -- --apk
 
+      # Android refuses to install unsigned APKs. With your own key (see README) updates install over
+      # the old version; without one a throwaway key is used and users must uninstall first.
+      - name: Sign Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TOOLS=/usr/local/lib/android/sdk/build-tools/34.0.0
+          KEYSTORE="$RUNNER_TEMP/release.keystore"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set. Signing with a throwaway key: users must uninstall the old app before each update."
+            export ANDROID_KEYSTORE_PASSWORD=$(openssl rand -hex 16)
+            keytool -genkeypair -keystore "$KEYSTORE" -alias syncall -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=SyncAll" -storepass:env ANDROID_KEYSTORE_PASSWORD
+          fi
+          UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk -name "*-unsigned.apk" | head -n 1)
+          "$TOOLS/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias syncall \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --out "SyncAll_${VERSION}_android.apk" "$RUNNER_TEMP/aligned.apk"
+          "$TOOLS/apksigner" verify "SyncAll_${VERSION}_android.apk"
+
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: SyncAll-Android-APK
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: SyncAll_*_android.apk
 
       - name: Attach Android APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK_PATH" "SyncAll_${VERSION}_android.apk"
           gh release upload "v${VERSION}" "SyncAll_${VERSION}_android.apk" --clobber

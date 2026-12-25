@@ -1,3 +1,6 @@
+// On Android the same steps run in the Kotlin plugin.
+#![cfg_attr(target_os = "android", allow(dead_code))]
+
 use rubato::{
     Resampler as RubatoResampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,
