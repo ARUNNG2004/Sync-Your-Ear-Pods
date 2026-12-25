@@ -70,3 +70,21 @@ jobs:
             pactl load-module module-null-sink sink_name=$name rate=48000 sink_properties=device.description=$name
           done
           xvfb-run -a bash tests/e2e-sound.sh src-tauri/target/debug/sync-your-ear-pods
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Compile the Rust code for Android
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$BIN/aarch64-linux-android24-clang" AR_aarch64_linux_android="$BIN/llvm-ar"
+          mkdir -p dist
+          cargo check --lib --target aarch64-linux-android --manifest-path src-tauri/Cargo.toml

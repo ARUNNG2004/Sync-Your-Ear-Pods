@@ -34,7 +34,7 @@ SyncAll copies whatever your device is playing to every output you choose: Bluet
 - **Each device listed once.** Windows describes one headset several times (stereo, hands-free, microphone). SyncAll shows the one device you own and whether it is really connected.
 - **Separate controls for each output.** Volume up to 150%, mute, 0–500 ms delay, bass, treble, and stereo, mono, left-only or right-only sound.
 - **Safe loudness.** A soft limiter reduces harsh distortion when you go above 100%.
-- **Live meters.** Level, latency and queue readings for each output (Windows and Android).
+- **Live meters.** Level, latency and queue readings for each output.
 - **Presets.** Three buttons that load a saved set of outputs and master volume.
 - **Desktop extras.** A global mute hotkey, a tray menu and a small always-on-top mini mode.
 
@@ -42,17 +42,15 @@ SyncAll copies whatever your device is playing to every output you choose: Bluet
 
 | | Windows | Android 10+ | macOS | Linux |
 | --- | --- | --- | --- | --- |
-| Play on several outputs | Yes | Yes, with one Bluetooth headset at a time | Yes | Limited, see [Linux](#linux) |
-| Capture system sound | Built in | Built in, asks each time you start | Needs [BlackHole](https://existential.audio/blackhole/) | Needs a "monitor" source |
+| Play on several outputs | Yes | Yes, with one Bluetooth headset at a time | Yes | Yes |
+| Capture system sound | Built in | Built in, asks each time you start | Needs [BlackHole](https://existential.audio/blackhole/) | Built in, with PulseAudio or PipeWire |
 | Find and pair Bluetooth devices | In the app | In the app | System settings | System settings |
 | Connect or disconnect a paired headset | In the app | System settings | System settings | System settings |
 | Forget a paired device | In the app | In the app, unless the phone refuses | System settings | System settings |
-| Meters for each output | Yes | Yes | No | No |
-| Buffer setting | Yes | Yes | No effect | No effect |
 | Tray menu, hotkey, mini mode | Yes | No | Yes | Yes, but the hotkey needs X11, not Wayland |
 
 > [!NOTE]
-> Windows is the main platform. Android support is new and has been tested on an Android 14 emulator, and Linux support is experimental. Reports from real phones, Macs and Linux computers are very welcome. The Android app installs on Android 7 and newer, but routing needs Android 10.
+> Windows is the main platform. Android support is new and has been tested on an Android 14 emulator, and macOS and Linux are tested automatically with virtual sound devices. Reports from real phones, Macs and Linux computers with real headsets are very welcome. The Android app installs on Android 7 and newer, but routing needs Android 10.
 
 ## Install
 
@@ -68,7 +66,7 @@ Download the file for your system from the [Releases page](https://github.com/AR
 The installers are not signed by a paid certificate, so your system may warn you the first time. Only continue with files from the Releases page above.
 
 - **Windows:** in the SmartScreen window, choose **More info**, then **Run anyway**.
-- **macOS:** move SyncAll to **Applications** and open it once. Then go to **System Settings → Privacy & Security** and press **Open Anyway**. If macOS says the app is damaged, which is common for unsigned apps on Apple silicon, run `xattr -dr com.apple.quarantine /Applications/SyncAll.app` in Terminal and open it again.
+- **macOS:** move SyncAll to **Applications** and open it once. Then go to **System Settings → Privacy & Security** and press **Open Anyway**. If macOS still says the app is damaged, run `xattr -dr com.apple.quarantine /Applications/SyncAll.app` in Terminal and open it again.
 - **Android:** allow your browser or file manager to install apps when asked. If an update will not install, uninstall the old version first.
 
 ## Quick start
@@ -79,7 +77,7 @@ The four pages open from the icons on the left, or at the bottom on a phone: arr
 
 1. Open the **Bluetooth & Audio Devices** page. Headsets that are already paired with this PC are in the list: press **Connect** or **Add to router** next to each one.
 2. For a new headset, press **Add Bluetooth device** and put the headset in pairing mode (usually: hold its button until the light blinks). Press **Pair** when it appears. A device that connects is added to the router, the list of outputs on the **Audio Router** page, for you.
-3. Open the **Audio Router** page. Press **Refresh**, then **Use Default** next to **SOURCE**, to pick the device Windows is playing on.
+3. Open the **Audio Router** page. Press **Use Default** next to **SOURCE** to pick the device Windows is playing on.
 4. Press **Add External** to add any wired or USB devices as well.
 5. Press **Start Routing** and play something.
 
@@ -98,24 +96,25 @@ The four pages open from the icons on the left, or at the bottom on a phone: arr
 1. Install [BlackHole 2ch](https://existential.audio/blackhole/), a free virtual sound device. SyncAll needs it to capture the Mac's sound.
 2. Connect your headphones in the system's Bluetooth settings.
 3. Choose BlackHole as the Mac's sound output. Do this last, because macOS often switches to headphones when they connect.
-4. In SyncAll, choose BlackHole as the **SOURCE**, add your outputs and press **Start Routing**. If macOS asks for microphone access, allow it: macOS treats BlackHole as a microphone.
+4. In SyncAll, choose BlackHole as the **SOURCE**, add your outputs and press **Start Routing**. When macOS asks for microphone access, allow it: macOS treats BlackHole as a microphone. If the level bar stays empty after that, stop and start routing once.
 5. When you are done, change the Mac's sound output back, or you will hear nothing.
 
 ### Linux
 
-SyncAll uses ALSA on Linux. ALSA usually lists sound cards and general entries such as `pulse` or `pipewire`, but not each Bluetooth headset by name, so you connect the parts with `pavucontrol`. Each entry can be used only once, either as the **SOURCE** or for one output, which limits how many headsets you can reach.
+SyncAll needs PulseAudio or PipeWire, which most desktops already run, and the `pactl`, `pacat` and `parec` tools from the `pulseaudio-utils` package.
 
 1. Connect your headphones in the system's Bluetooth settings.
-2. In SyncAll, choose a **SOURCE** with "monitor" in its name. If there is none, turn the master volume down for now, because SyncAll will first pick up the default input, which can be your microphone.
-3. Press **Add Output** and choose a wired or USB device, or `pulse` or `pipewire` for a Bluetooth headset. Press **Start Routing**.
-4. In the **Playback** tab of `pavucontrol`, find the entry with `sync-your-ear-pods` in its name, which is SyncAll, and send it to your headset.
-5. If you had no monitor source, open the **Recording** tab and point the `sync-your-ear-pods` entry to the monitor of the device your apps play on. Do not also use that device as an output, or you will get an echo.
+2. In SyncAll, press **Use Default** to pick the device your apps are playing on. Its name starts with "Monitor of".
+3. Press **Add External**, or choose devices one by one with **Add Output**. Each Bluetooth headset has its own name.
+4. Press **Start Routing** and play something.
+
+Without a sound server SyncAll falls back to ALSA, which lists sound cards but not each Bluetooth headset.
 
 ## Using the app
 
 ### Audio Router
 
-**SOURCE** is the sound that gets copied. On Windows, choose the device your apps are playing on. On Android it is always the phone's own sound. On macOS and Linux the list shows input devices, including your microphone, so choose BlackHole or a monitor source.
+**SOURCE** is the sound that gets copied. On Windows, choose the device your apps are playing on. On Android it is always the phone's own sound. On Linux it is the "monitor" of that device. On macOS the list shows input devices, including your microphone, so choose BlackHole.
 
 Each row under **OUTPUTS** is one device:
 
@@ -130,11 +129,7 @@ Each row under **OUTPUTS** is one device:
 | **Test** | Plays two short notes on that device |
 | Bin button | Removes the output. Stop routing first. |
 
-Volume, mute, delay, tone and channel changes apply immediately. While routing is on, press **Refresh** after you:
-
-- add an output, choose another device for one, or turn on one that was off when routing started
-- load a preset or press **Use Default**
-- reconnect a headset that dropped out (Android does this by itself)
+All changes apply immediately. Adding an output, choosing another device or loading a preset interrupts the sound for a moment. If a headset drops out, SyncAll starts it again when it reconnects.
 
 Each row also shows a status:
 
@@ -147,16 +142,14 @@ Each row also shows a status:
 | Muted / Disabled | You turned the sound or the output off |
 | Offline | The device was not connected when you looked or started routing |
 | Duplicate | The same device is already used in another row |
-| Stream error, Open failed or similar | The device dropped out or could not be opened. Reconnect it and press **Refresh**. |
-
-On macOS and Linux a row keeps showing **Playing** while routing is on, even after you mute it, turn it off or the device drops out. If a device goes silent there, reconnect it and press **Refresh**.
+| Stream error, Open failed or similar | The device dropped out or could not be opened. It starts again when it reconnects. If not, press **Refresh**. |
 
 A **HFP Low Quality** badge means only the headset's call output is available. See [Troubleshooting](#troubleshooting).
 
 Other buttons on this page:
 
 - **Add Output** adds an empty row, in which you choose one device.
-- **Add External** adds every connected device except built-in speakers and virtual devices. You can include those in Settings. SyncAll recognises them by name, which works best on Windows. TVs and monitors connected by HDMI or DisplayPort often count as built-in, so add them with **Add Output**. On macOS and Linux it may add rows you do not want.
+- **Add External** adds every connected device except built-in speakers and virtual devices. You can include those in Settings. On Windows and macOS SyncAll recognises them by name, so check the result.
 - **Auto-sync** plays the test notes on all your outputs at once. See [Getting everything in sync](#getting-everything-in-sync).
 - **Gaming, Party, Night** are presets. Click to load one. **Shift+click** saves your current outputs and master volume to it, so saving needs a keyboard. Until you save something, they only change the master volume (100%, 120% and 65%).
 
@@ -164,7 +157,7 @@ Other buttons on this page:
 
 ![The devices page while searching for new Bluetooth devices](docs/images/devices.png)
 
-This page lists your paired, plugged-in and built-in devices. On Linux it lists Bluetooth devices only. Virtual devices are hidden unless you turn them on in Settings.
+This page lists your paired, plugged-in and built-in devices. Virtual devices are hidden unless you turn them on in Settings.
 
 | Status | Meaning |
 | --- | --- |
@@ -177,16 +170,14 @@ If a device needs a code, Windows users see it in the app and Android users see 
 
 ### Latency & Health
 
-These readings are available on Windows and Android.
-
 | Column | Meaning |
 | --- | --- |
 | Latency | The app's own buffer plus your delay. The extra time a Bluetooth headset needs is not included, because the app cannot measure it. |
 | Queue fill | How much sound is waiting to be played |
-| Underruns | Times the app looked for new sound and found none. On Windows this also rises during normal playback, so a rising number alone is not a fault. |
+| Underruns | Times the device ran out of sound. One more when the source pauses is normal. Linux does not report this. |
 | Overruns | Times sound was skipped because the output could not keep up |
 
-Judge by ear. If you hear gaps or crackling, or overruns keep climbing, try the **Stable** buffer.
+If underruns or overruns keep climbing while music plays, or you hear gaps, try the **Stable** buffer.
 
 ### Settings
 
@@ -210,14 +201,14 @@ Judge by ear. If you hear gaps or crackling, or overruns keep climbing, try the 
 
 Every Bluetooth headset adds its own delay, often 100–300 ms, and two models rarely match. SyncAll cannot measure this, so you set it by ear:
 
-1. Stop routing if it is on. On Windows, make a device that is not one of the headsets, such as the laptop speakers, the Windows sound output. **Sound Settings** on the devices page takes you there. Then press **Refresh** and **Use Default** in SyncAll. When you start routing, every headset is a copy with its own **Delay**. A row marked **Direct** cannot be delayed.
+1. Stop routing if it is on. On Windows, make a device that is not one of the headsets, such as the laptop speakers, the Windows sound output. **Sound Settings** on the devices page takes you there. Then press **Use Default** in SyncAll. When you start routing, every headset is a copy with its own **Delay**. A row marked **Direct** cannot be delayed.
 2. Start routing and play something with a clear beat.
 3. Listen to two devices together. Raise the **Delay** of the one you hear **first** until they match.
 4. Repeat for the others, always comparing with the slowest device, which stays at 0 ms.
 
 On Android you cannot choose the source. The device the phone is using is always **Direct**, and you can only delay the others.
 
-**Auto-sync** plays the same notes on every connected output that is turned on, which quickly shows how far apart they are. Stop routing first, so the notes are not copied as well. It does not change any setting, and it ignores the delays you have set, so check your result with real music. Do not rely on it on Android, where devices may start the notes at different times.
+**Auto-sync** plays the same notes on every connected output that is turned on, each with its own **Delay**, so you can hear how well they match. It pauses routing while it plays and changes no setting. Do not rely on it on Android, where devices may start the notes at different times.
 
 For video, remember that every copy is later than the picture. Many players have their own audio delay setting to correct this.
 
@@ -228,14 +219,6 @@ For video, remember that every copy is later than the picture. Many players have
 - **Protected apps on Android:** an app can block its sound from being captured. You will hear it only on the phone's own output.
 - **Not for calls:** the delay is fine for music and films but noticeable in calls and fast games.
 
-### Known issues
-
-- **Tray menu:** the tray entry has no picture yet. On Windows, look for an empty space with the tooltip "SyncAll". **Show SyncAll** does not bring back a minimised window; use the taskbar or Dock.
-- **Status after routing ends by itself:** if you stop from the Android notification, or the source fails, rows can still say **Playing** or **Direct**. The bar at the bottom shows the truth: **Live** or **Stopped**.
-- **macOS and Linux, mute:** an output that was muted or turned off can come back up to a second late. Press **Refresh** to fix it.
-- **macOS and Linux, Connect in settings:** this button shows an error. Open the system's Bluetooth settings yourself.
-- **macOS, microphone access:** macOS may block the captured sound without asking. Check **System Settings → Privacy & Security → Microphone** if the level bar stays empty.
-
 ## Troubleshooting
 
 | Problem | What to try |
@@ -244,8 +227,8 @@ For video, remember that every copy is later than the picture. Many players have
 | "… did not answer" when connecting | Switch it on or take it out of its case, and disconnect it from the phone it last used. |
 | "Windows has no audio driver ready" | Forget the device with the bin button, then pair it again. |
 | "Your sound already plays there" | The only output is also the source. Add another output, or choose a different source. |
-| The level bar under **SOURCE** stays empty while music plays | The **SOURCE** is not the device your apps play on. On Windows, stop routing, press **Refresh**, then **Use Default**, and start again. On macOS, choose BlackHole both here and as the Mac's sound output. On Linux, choose a monitor source. |
-| Sound stutters | Use the **Stable** buffer (Windows and Android), play on fewer Bluetooth headsets, and keep them close to the computer. |
+| The level bar under **SOURCE** stays empty while music plays | The **SOURCE** is not the device your apps play on. On Windows and Linux, press **Use Default**. On macOS, choose BlackHole both here and as the Mac's sound output, and check that SyncAll is allowed under **System Settings → Privacy & Security → Microphone**. |
+| Sound stutters | Use the **Stable** buffer, play on fewer Bluetooth headsets, and keep them close to the computer. |
 | **HFP Low Quality** badge | Windows offers only the headset's call output, not its stereo output. Disconnect the headset and connect it again, or turn on its stereo output in the Windows sound settings, then press **Refresh**. |
 | Music sounds like a phone call | An app is using the headset's microphone, which switches it to call mode. Close that app, or choose another microphone in it. |
 | "This phone can't play here and on its current device at the same time" | A limit of that phone. Try another pair of outputs, such as a Bluetooth headset with the speaker. |
@@ -257,7 +240,7 @@ Still stuck? Open an [issue](https://github.com/ARUNNG2004/Sync-Your-Ear-Pods/is
 ## Privacy and permissions
 
 - Sound is processed in memory on your device. It is never saved or sent anywhere.
-- On macOS and Linux SyncAll records the input you choose as **SOURCE**. If you choose a microphone, it plays your microphone.
+- On macOS SyncAll records the input you choose as **SOURCE**. It never picks your microphone by itself.
 - There are no accounts, ads or tracking.
 - The only thing the app itself loads from the internet is its fonts, from Google Fonts. Without a connection it uses your system's fonts.
 
@@ -294,16 +277,16 @@ flowchart LR
 
 One thread captures the source. Each output has its own queue and its own thread, so a slow headset does not hold up the others.
 
-- **Different clocks:** no two devices run at exactly the same speed. On Windows, when an output falls more than 250 ms behind, SyncAll skips ahead so the delay cannot keep growing.
+- **Different clocks:** no two devices run at exactly the same speed. When an output falls more than 250 ms behind, SyncAll skips ahead so the delay cannot keep growing.
 - **Different sample rates:** on desktop, sound is converted for outputs that do not run at the source's rate.
 - **One entry per device (Windows):** all parts of one headset share a container id, which SyncAll uses to join them.
 - **No echo (Android):** SyncAll keeps checking which device the phone is using and does not send that device a second copy. Android 10 to 12 do not tell apps which device that is, so there SyncAll assumes Bluetooth first, then wired or USB.
 
-| Part | Windows | macOS and Linux | Android |
-| --- | --- | --- | --- |
-| Sound | WASAPI loopback and shared mode | `cpal` | `AudioPlaybackCapture` and `AudioTrack` |
-| Bluetooth | WinRT and the Bluetooth audio driver | Lists paired devices only | Android Bluetooth API |
-| Language | Rust | Rust | Kotlin |
+| Part | Windows | macOS | Linux | Android |
+| --- | --- | --- | --- | --- |
+| Sound | WASAPI loopback and shared mode | CoreAudio through `cpal` | PulseAudio or PipeWire | `AudioPlaybackCapture` and `AudioTrack` |
+| Bluetooth | WinRT and the Bluetooth audio driver | Lists paired devices only | Lists paired devices only | Android Bluetooth API |
+| Language | Rust | Rust | Rust | Kotlin |
 
 The interface is React 18, TypeScript, Zustand and Vite, inside [Tauri 2](https://v2.tauri.app/).
 
@@ -318,14 +301,16 @@ src/                         Interface
   store/useAppStore.ts       App state and saved settings
 src-tauri/src/               Rust backend
   lib.rs                     Commands, tray menu and hotkey
-  audio.rs                   Device list, capture and outputs
+  audio.rs                   Shared audio types and the Windows engine
+  audio_unix.rs              macOS and Linux engine
   dsp.rs                     Delay, tone, limiter, resampling
   devices.rs                 Joins duplicate entries into one device
   bluetooth/                 Windows, Android, and macOS/Linux versions
   mobile.rs                  Connects Rust to the Android plugin
   config.rs                  Settings file and upgrades from old versions
 src-tauri/mobile-plugin/     Android plugin (Kotlin)
-.github/workflows/           Release build
+tests/                       Sound test for macOS and Linux
+.github/workflows/           Checks and release build
 ```
 
 ### Run it on your computer
@@ -347,6 +332,8 @@ Quit an installed SyncAll first. Only one copy can run at a time, so the develop
 npx tsc --noEmit                                         # types
 cargo test --lib --manifest-path src-tauri/Cargo.toml    # Rust tests
 ```
+
+GitHub runs these checks on every branch and pull request. On macOS and Linux it also plays a tone through the real app with virtual sound devices and checks that every output receives it ([tests/e2e-sound.sh](tests/e2e-sound.sh)).
 
 ### Build installers
 
@@ -427,4 +414,4 @@ Bug reports, fixes, translations, documentation and tests on real devices are al
 
 ## License
 
-SyncAll is released under the [MIT License](https://opensource.org/license/mit). You may use, change and share it, including commercially.
+SyncAll is released under the [MIT License](LICENSE). You may use, change and share it, including commercially.
