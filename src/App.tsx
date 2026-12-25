@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -22,22 +22,29 @@ import {
   VolumeX,
   Wand2,
 } from "lucide-react";
-import { DEFAULT_CONFIG, makeUid, useAppStore } from "./store/useAppStore";
+import { DevicesView } from "./components/DevicesView";
+import { DEFAULT_CONFIG, findOutput, newOutputRow, useAppStore } from "./store/useAppStore";
 import type {
   AppConfig,
   AudioDeviceInfo,
-  BluetoothDeviceEntry,
   BufferPreset,
   ChannelMode,
   DeviceInventory,
   DeviceKind,
   OutputMeterSample,
   OutputRowConfig,
-  PairedDevice,
-  PairedDeviceType,
   RouterStatusEvent,
   RowRuntimeStatus,
 } from "./types";
+
+/** Black or white, whichever is easier to read on the accent color. */
+function textOn(hex: string): string {
+  const [r, g, b] = [1, 3, 5].map((i) => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.19 ? "#000000" : "#ffffff";
+}
 
 function badgeLabel(kind: DeviceKind): string {
   return kind === "bt" ? "BT" : kind === "ext" ? "EXT" : kind === "int" ? "INT" : "VIRT";
@@ -53,8 +60,6 @@ export default function App() {
     level,
     rowStatus,
     meters,
-    btDevices,
-    btScanning,
     statusDetail,
     savedLabel,
     toasts,
@@ -66,29 +71,21 @@ export default function App() {
     setLevel,
     setRowStatus,
     setMeters,
-    setBtDevices,
-    setBtScanning,
     setStatusDetail,
     pushToast,
     persistConfig,
     addOutputRow,
+    addOutputs,
     updateRow,
     removeRow,
   } = useAppStore();
 
   const [expandedEq, setExpandedEq] = useState<Record<string, boolean>>({});
   const [showOnboarding, setShowOnboarding] = useState<boolean>(false);
-  const [showAddDevice, setShowAddDevice] = useState<boolean>(false);
-  const [newDevType, setNewDevType] = useState<PairedDeviceType | "bluetooth">("bluetooth");
-  const [newDevName, setNewDevName] = useState<string>("");
-  const [pairingCode, setPairingCode] = useState<string>(() =>
-    `PAIR-${Math.random().toString(36).substring(2, 6).toUpperCase()}`
-  );
-  const [editingDevId, setEditingDevId] = useState<string | null>(null);
-  const [editingDevName, setEditingDevName] = useState<string>("");
+  const isAndroid = inventory.osPlatform === "android";
 
-  // Apply theme & accent CSS variables
-  useEffect(() => {
+  // Apply theme & accent CSS variables (before painting, so the wrong theme never flashes)
+  useLayoutEffect(() => {
     const root = document.documentElement;
     const resolved =
       config.theme === "system"
@@ -97,7 +94,11 @@ export default function App() {
           : "dark"
         : config.theme;
     root.setAttribute("data-theme", resolved);
-    root.style.setProperty("--accent", config.accentColor || "#0078d4");
+    const accent = config.accentColor || "#0078d4";
+    root.style.setProperty("--accent", accent);
+    root.style.setProperty("--on-accent", textOn(accent));
+    const color = getComputedStyle(root).getPropertyValue("--chrome").trim();
+    invoke("set_system_bars", { color, dark: resolved === "dark" }).catch(() => {});
   }, [config.theme, config.accentColor]);
 
   const refreshDevices = useCallback(async () => {
@@ -115,18 +116,6 @@ export default function App() {
     }
   }, [pushToast, setInventory, setRefreshing, setStatusDetail]);
 
-  const scanBluetooth = useCallback(async () => {
-    setBtScanning(true);
-    try {
-      const list = await invoke<BluetoothDeviceEntry[]>("scan_bluetooth_devices");
-      setBtDevices(list);
-    } catch {
-      setBtDevices([]);
-    } finally {
-      setBtScanning(false);
-    }
-  }, [setBtDevices, setBtScanning]);
-
   const handleStart = useCallback(
     async (cfgArg?: AppConfig, invArg?: DeviceInventory) => {
       const cfg = cfgArg ?? useAppStore.getState().config;
@@ -139,7 +128,9 @@ export default function App() {
 
       const targets: OutputRowConfig[] = [];
       const nextStatus: Record<string, RowRuntimeStatus> = {};
+      const onAndroid = inv.osPlatform === "android";
       let directCount = 0;
+      let copyCount = 0;
       const seen = new Set<string>();
 
       for (const row of cfg.outputs) {
@@ -147,14 +138,23 @@ export default function App() {
           nextStatus[row.uid] = { state: "idle", text: "Disabled" };
           continue;
         }
-        const dst = inv.outputs.find((o) => o.id === row.deviceId || o.name === row.deviceName);
+        const dst = findOutput(inv.outputs, row);
         if (!dst) {
           nextStatus[row.uid] = { state: "offline", text: "Offline" };
           continue;
         }
-        if (src.name.includes(dst.name) || dst.id === src.id) {
+        // Only Linux names its loopback sources after the output ("Monitor of ...").
+        const isSource =
+          dst.id === src.id || (inv.osPlatform === "linux" && src.name.includes(dst.name));
+        if (isSource) {
           nextStatus[row.uid] = { state: "live", text: "Direct" };
           directCount += 1;
+          // Android can move its own sound to another device at any time, so its engine needs to
+          // know this row as well.
+          if (onAndroid && !seen.has(dst.id)) {
+            seen.add(dst.id);
+            targets.push({ ...row, deviceId: dst.id, deviceName: dst.name });
+          }
           continue;
         }
         if (seen.has(dst.id)) {
@@ -162,16 +162,18 @@ export default function App() {
           continue;
         }
         seen.add(dst.id);
+        copyCount += 1;
         targets.push({ ...row, deviceId: dst.id, deviceName: dst.name });
         nextStatus[row.uid] = { state: "idle", text: "Starting..." };
       }
 
       setRowStatus(() => nextStatus);
-      if (targets.length === 0) {
+      // A running Android session waits for the other device to come back.
+      if (copyCount === 0 && !(onAndroid && useAppStore.getState().running)) {
         pushToast(
           "warn",
           directCount > 0
-            ? "Enable at least one other output besides the Source device."
+            ? "Your sound already plays there. Add and enable another output to share it."
             : "Select and enable at least one connected output."
         );
         return;
@@ -185,7 +187,7 @@ export default function App() {
         await invoke("set_buffer_preset", { preset: cfg.bufferPreset });
         await invoke("start_routing", { sourceId: src.id, outputs: targets });
         setRunning(true);
-        const total = targets.length + (directCount > 0 ? 1 : 0);
+        const total = copyCount + (directCount > 0 ? 1 : 0);
         setStatusDetail(`Routing to ${total} active output(s)`);
       } catch (err) {
         pushToast("error", `Start failed: ${String(err)}`);
@@ -205,11 +207,24 @@ export default function App() {
     }
   }, [setLevel, setRowStatus, setRunning, setStatusDetail]);
 
+  /** Apply added or reconnected outputs to a running session. */
+  const restartRouting = useCallback(async () => {
+    const state = useAppStore.getState();
+    if (!state.running) return;
+    // Android swaps the outputs in place; stopping there would ask to allow capturing again.
+    if (state.inventory.osPlatform !== "android") await handleStop();
+    await handleStart();
+  }, [handleStart, handleStop]);
+
   useEffect(() => {
     let unsubs: Array<() => void> = [];
+    let disposed = false;
     (async () => {
       const [inv, loadedCfg, cfgPath] = await Promise.all([
-        invoke<DeviceInventory>("list_audio_devices"),
+        invoke<DeviceInventory>("list_audio_devices").catch((err) => {
+          pushToast("error", `Device scan failed: ${String(err)}`);
+          return useAppStore.getState().inventory;
+        }),
         invoke<AppConfig>("load_config").catch(() => DEFAULT_CONFIG),
         invoke<string>("get_config_path").catch(() => ""),
       ]);
@@ -226,20 +241,7 @@ export default function App() {
 
       const initialOutputs: OutputRowConfig[] = !isFirstRun
         ? loadedCfg.outputs
-        : [
-            {
-              uid: makeUid(),
-              deviceId: "",
-              deviceName: "",
-              enabled: true,
-              volume: 100,
-              muted: false,
-              delayMs: 0,
-              bassDb: 0,
-              trebleDb: 0,
-              channelMode: "stereo",
-            },
-          ];
+        : [newOutputRow()];
 
       const merged: AppConfig = {
         ...DEFAULT_CONFIG,
@@ -248,8 +250,8 @@ export default function App() {
         sourceName: resolvedSource?.name ?? "",
         outputs: initialOutputs,
       };
+      if (disposed) return;
       setConfig(merged);
-      scanBluetooth();
 
       if (merged.autoStart && initialOutputs.some((o) => o.deviceId || o.deviceName)) {
         window.setTimeout(() => handleStart(merged, inv), 350);
@@ -257,7 +259,10 @@ export default function App() {
     })();
 
     Promise.all([
-      listen<number>("audio-level", (ev) => setLevel(ev.payload)),
+      listen<number>("audio-level", (ev) => {
+        // One last reading can arrive just after stopping.
+        if (useAppStore.getState().running) setLevel(ev.payload);
+      }),
       listen<OutputMeterSample[]>("output-meters", (ev) => setMeters(ev.payload)),
       listen<RouterStatusEvent>("row-status", (ev) =>
         setRowStatus((prev) => ({
@@ -271,8 +276,12 @@ export default function App() {
         if (ev.payload) setStatusDetail(ev.payload);
       }),
       listen<DeviceInventory>("devices-changed", (ev) => {
+        const ids = (inv: DeviceInventory) => inv.outputs.map((o) => o.id).join("|");
+        const changed = ids(ev.payload) !== ids(useAppStore.getState().inventory);
         setInventory(ev.payload);
-        pushToast("info", "Audio devices updated (hot-plug detected)");
+        if (!changed) return;
+        pushToast("info", "Audio devices updated");
+        if (ev.payload.osPlatform === "android") restartRouting();
       }),
       listen("hotkey-toggle-mute", () => {
         const cur = useAppStore.getState().config;
@@ -286,10 +295,12 @@ export default function App() {
         else handleStart();
       }),
     ]).then((fns) => {
-      unsubs = fns;
+      if (disposed) fns.forEach((fn) => fn());
+      else unsubs = fns;
     });
 
     return () => {
+      disposed = true;
       unsubs.forEach((fn) => fn());
     };
   }, [
@@ -297,7 +308,7 @@ export default function App() {
     handleStop,
     persistConfig,
     pushToast,
-    scanBluetooth,
+    restartRouting,
     setConfig,
     setConfigPath,
     setInventory,
@@ -307,15 +318,6 @@ export default function App() {
     setRunning,
     setStatusDetail,
   ]);
-
-  const liveOutputMap = useMemo(() => {
-    const map = new Map<string, AudioDeviceInfo>();
-    for (const o of inventory.outputs) {
-      map.set(o.id, o);
-      map.set(o.name, o);
-    }
-    return map;
-  }, [inventory.outputs]);
 
   const selectedSource = useMemo(
     () => inventory.sources.find((s) => s.id === config.sourceId || s.name === config.sourceName),
@@ -327,40 +329,27 @@ export default function App() {
     [inventory.sources]
   );
 
-  const addExternalOutputs = () => {
-    const existing = new Set(config.outputs.map((o) => o.deviceName));
-    const toAdd: OutputRowConfig[] = [];
-    for (const dev of inventory.outputs) {
-      if (dev.kind === "int" && !config.includeInternal) continue;
-      if (dev.kind === "virt" && !config.includeVirtual) continue;
-      if (existing.has(dev.name)) continue;
-      toAdd.push({
-        uid: makeUid(),
-        deviceId: dev.id,
-        deviceName: dev.name,
-        enabled: true,
-        volume: 100,
-        muted: false,
-        delayMs: 0,
-        bassDb: 0,
-        trebleDb: 0,
-        channelMode: "stereo",
-      });
-      existing.add(dev.name);
-    }
-    const cleaned = config.outputs.filter((o) => o.deviceName !== "" || o.deviceId !== "");
-    if (toAdd.length > 0) {
-      persistConfig({ ...config, outputs: [...cleaned, ...toAdd] }, true);
-      pushToast("success", `Added ${toAdd.length} external output(s)`);
+  const addExternalOutputs = useCallback(async () => {
+    // Read the store, not this render: callers may just have refreshed the devices.
+    const { config: cfg, inventory: inv } = useAppStore.getState();
+    const added = addOutputs(
+      inv.outputs.filter(
+        (d) =>
+          (d.kind !== "int" || cfg.includeInternal) && (d.kind !== "virt" || cfg.includeVirtual)
+      )
+    );
+    if (added > 0) {
+      pushToast("success", `Added ${added} device(s) to the router`);
+      await restartRouting();
     } else {
-      pushToast("info", "All external Bluetooth & wired devices are already listed");
+      pushToast("info", "All connected external devices are already in the router");
     }
-  };
+  }, [addOutputs, pushToast, restartRouting]);
 
   const triggerAutoSync = async () => {
     const ids = config.outputs
       .filter((o) => o.enabled)
-      .map((o) => liveOutputMap.get(o.deviceId) || liveOutputMap.get(o.deviceName))
+      .map((o) => findOutput(inventory.outputs, o))
       .filter((d): d is AudioDeviceInfo => Boolean(d))
       .map((d) => d.id);
     if (ids.length === 0) {
@@ -443,26 +432,25 @@ export default function App() {
             </span>
           </div>
 
-          <button
-            className="btn-icon"
-            title={config.miniMode ? "Expand Window" : "Compact Mini Mode (Always on Top)"}
-            onClick={() => {
-              const mini = !config.miniMode;
-              persistConfig({ ...config, miniMode: mini }, true);
-              invoke("set_mini_mode", { mini }).catch(() => {});
-            }}
-          >
-            {config.miniMode ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
-          </button>
+          {!isAndroid && (
+            <button
+              className="btn-icon"
+              title={config.miniMode ? "Expand Window" : "Compact Mini Mode (Always on Top)"}
+              onClick={() => {
+                const mini = !config.miniMode;
+                persistConfig({ ...config, miniMode: mini }, true);
+                invoke("set_mini_mode", { mini }).catch(() => {});
+              }}
+            >
+              {config.miniMode ? <Maximize2 size={14} /> : <Minimize2 size={14} />}
+            </button>
+          )}
 
           <button
             className="btn"
             disabled={refreshing}
             onClick={async () => {
-              const wasRunning = running;
-              if (wasRunning) await handleStop();
-              const inv = await refreshDevices();
-              if (wasRunning && inv) await handleStart(useAppStore.getState().config, inv);
+              if (await refreshDevices()) await restartRouting();
             }}
           >
             <RefreshCw size={13} />
@@ -645,8 +633,7 @@ export default function App() {
                   </div>
                 ) : (
                   config.outputs.map((row) => {
-                    const liveDev =
-                      liveOutputMap.get(row.deviceId) || liveOutputMap.get(row.deviceName);
+                    const liveDev = findOutput(inventory.outputs, row);
                     const kind: DeviceKind = liveDev?.kind ?? "ext";
                     const meter = meters[row.uid];
                     const st: RowRuntimeStatus = rowStatus[row.uid] ?? (
@@ -738,7 +725,9 @@ export default function App() {
                             className="btn btn-sm"
                             onClick={() =>
                               liveDev
-                                ? invoke("test_output", { deviceId: liveDev.id })
+                                ? invoke("test_output", { deviceId: liveDev.id }).catch((err) =>
+                                    pushToast("error", String(err))
+                                  )
                                 : pushToast("warn", "Device is offline")
                             }
                           >
@@ -865,362 +854,15 @@ export default function App() {
           )}
 
           {config.activeView === "bluetooth" && (
-            <>
-              <div className="view-header">
-                <span className="view-title">BLUETOOTH & AUDIO DEVICES</span>
-                <span className="view-sub">
-                  {btScanning
-                    ? "Scanning..."
-                    : `${btDevices.filter((d) => d.connected).length} active / ${btDevices.length} total`}
-                </span>
-              </div>
-              <div className="toolbar">
-                <div className="toolbar-right">
-                  <button
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      setPairingCode(
-                        `PAIR-${Math.random().toString(36).substring(2, 6).toUpperCase()}`
-                      );
-                      setShowAddDevice((v) => !v);
-                    }}
-                  >
-                    <Plus size={12} /> Add new device
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => invoke("open_bluetooth_settings")}
-                  >
-                    Bluetooth Settings
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => invoke("open_sound_settings")}
-                  >
-                    Sound Settings
-                  </button>
-                </div>
-                <div className="toolbar-right">
-                  <button
-                    className="btn btn-sm"
-                    onClick={async () => {
-                      await refreshDevices();
-                      addExternalOutputs();
-                      persistConfig({ ...config, activeView: "router" }, true);
-                    }}
-                  >
-                    Sync to Router →
-                  </button>
-                  <button className="btn btn-sm" onClick={scanBluetooth}>
-                    <RefreshCw size={12} /> Scan
-                  </button>
-                </div>
-              </div>
-
-              {showAddDevice && (
-                <div className="output-card" style={{ marginBottom: 10 }}>
-                  <div className="card-top" style={{ justifyContent: "space-between" }}>
-                    <strong>Add New Device</strong>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => setShowAddDevice(false)}
-                    >
-                      Close
-                    </button>
-                  </div>
-
-                  <div className="card-bottom">
-                    <div className="control-group">
-                      <span>Device Type</span>
-                      <select
-                        className="select"
-                        value={newDevType}
-                        onChange={(e) =>
-                          setNewDevType(e.target.value as PairedDeviceType | "bluetooth")
-                        }
-                      >
-                        <option value="bluetooth">Bluetooth Headphones / Earpods</option>
-                        <option value="windows">Windows laptop</option>
-                        <option value="mac">Mac</option>
-                        <option value="linux">Linux</option>
-                        <option value="other">Other</option>
-                      </select>
-                    </div>
-
-                    {newDevType !== "bluetooth" && (
-                      <div className="control-group" style={{ flex: 1 }}>
-                        <span>Name</span>
-                        <input
-                          className="select"
-                          style={{ flex: 1 }}
-                          placeholder="e.g. My Windows Laptop"
-                          value={newDevName}
-                          onChange={(e) => setNewDevName(e.target.value)}
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  {newDevType === "bluetooth" ? (
-                    <div className="card-bottom">
-                      <span style={{ color: "var(--fg-dim)", fontSize: 12 }}>
-                        Put your Bluetooth earpods/headphones in pairing mode, then click{" "}
-                        <strong>Pair in OS Bluetooth</strong>. Once connected, click{" "}
-                        <strong>Scan &amp; Sync</strong> to add all N headphones to the router.
-                      </span>
-                      <div className="toolbar-right">
-                        <button
-                          className="btn btn-primary btn-sm"
-                          onClick={() => invoke("open_bluetooth_settings")}
-                        >
-                          <Bluetooth size={12} /> Pair in OS Bluetooth
-                        </button>
-                        <button
-                          className="btn btn-sm"
-                          onClick={async () => {
-                            await scanBluetooth();
-                            await refreshDevices();
-                            addExternalOutputs();
-                            setShowAddDevice(false);
-                          }}
-                        >
-                          <RefreshCw size={12} /> Scan &amp; Sync
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      {newDevType === "windows" && (
-                        <div className="note-box" style={{ marginTop: 0 }}>
-                          <strong>Windows Laptop Setup:</strong> 1. Download and run the{" "}
-                          <strong>SyncAll</strong> Windows installer (
-                          <code>SyncAll_setup.exe</code>) on your laptop. 2. Keep the
-                          Windows app running and enter the pairing code below.{" "}
-                          <button
-                            className="btn btn-sm"
-                            style={{ marginLeft: 6 }}
-                            onClick={() =>
-                              invoke("open_external_url", {
-                                url: "https://github.com/releases/latest",
-                              })
-                            }
-                          >
-                            Download Windows Installer
-                          </button>
-                        </div>
-                      )}
-
-                      <div className="card-bottom">
-                        <div className="control-group">
-                          <span>Pairing Code:</span>
-                          <strong className="mono">{pairingCode}</strong>
-                          <span style={{ color: "var(--fg-muted)" }}>
-                            Link: syncall://pair?code={pairingCode}
-                          </span>
-                        </div>
-                        <div className="toolbar-right">
-                          <button
-                            className="btn btn-sm"
-                            onClick={async () => {
-                              await navigator.clipboard.writeText(
-                                `syncall://pair?code=${pairingCode}`
-                              );
-                              pushToast("info", "Connection link copied");
-                            }}
-                          >
-                            <Copy size={12} /> Copy Link
-                          </button>
-                          <button
-                            className="btn btn-primary btn-sm"
-                            onClick={() => {
-                              const trimmed = newDevName.trim();
-                              if (!trimmed) {
-                                pushToast("warn", "Enter a device name first.");
-                                return;
-                              }
-                              const exists = (config.pairedDevices || []).some(
-                                (d) => d.name.toLowerCase() === trimmed.toLowerCase()
-                              );
-                              if (exists) {
-                                pushToast("warn", `"${trimmed}" is already in your devices list.`);
-                                return;
-                              }
-                              const created: PairedDevice = {
-                                id: makeUid(),
-                                name: trimmed,
-                                deviceType: newDevType,
-                                pairingCode,
-                                status: "connecting",
-                              };
-                              const withConnecting = [...(config.pairedDevices || []), created];
-                              persistConfig({ ...config, pairedDevices: withConnecting }, true);
-                              setNewDevName("");
-                              setShowAddDevice(false);
-
-                              window.setTimeout(() => {
-                                const cur = useAppStore.getState().config.pairedDevices || [];
-                                const nextStatus: PairedDevice["status"] =
-                                  newDevType === "windows" || inventory.outputs.length > 0
-                                    ? "connected"
-                                    : "failed";
-                                const updated = cur.map((d) =>
-                                  d.id === created.id ? { ...d, status: nextStatus } : d
-                                );
-                                persistConfig(
-                                  { ...useAppStore.getState().config, pairedDevices: updated },
-                                  true
-                                );
-                              }, 900);
-                            }}
-                          >
-                            Connect Device
-                          </button>
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-
-              <div className="table-shell">
-                <table className="bt-table">
-                  <thead>
-                    <tr>
-                      <th>DEVICE NAME</th>
-                      <th>CATEGORY</th>
-                      <th>STATUS</th>
-                      <th style={{ textAlign: "right" }}>ACTIONS</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(config.pairedDevices || []).map((pd) => (
-                      <tr key={pd.id}>
-                        <td>
-                          {editingDevId === pd.id ? (
-                            <input
-                              className="select"
-                              value={editingDevName}
-                              onChange={(e) => setEditingDevName(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && editingDevName.trim()) {
-                                  const next = config.pairedDevices.map((d) =>
-                                    d.id === pd.id ? { ...d, name: editingDevName.trim() } : d
-                                  );
-                                  persistConfig({ ...config, pairedDevices: next }, true);
-                                  setEditingDevId(null);
-                                }
-                              }}
-                            />
-                          ) : (
-                            pd.name
-                          )}
-                        </td>
-                        <td style={{ color: "var(--fg-dim)" }}>
-                          {pd.deviceType === "windows"
-                            ? "Windows laptop"
-                            : pd.deviceType === "mac"
-                            ? "Mac"
-                            : pd.deviceType === "linux"
-                            ? "Linux"
-                            : "Other"}
-                        </td>
-                        <td>
-                          <span
-                            style={{
-                              color:
-                                pd.status === "connected"
-                                  ? "var(--green)"
-                                  : pd.status === "failed"
-                                  ? "var(--red)"
-                                  : "var(--amber)",
-                            }}
-                          >
-                            {pd.status === "connected"
-                              ? "Connected"
-                              : pd.status === "failed"
-                              ? "Failed — check internet, firewall, or that the Windows app is running"
-                              : "Connecting..."}
-                          </span>
-                        </td>
-                        <td style={{ textAlign: "right" }}>
-                          <div className="toolbar-right" style={{ justifyContent: "flex-end" }}>
-                            {pd.status === "failed" && (
-                              <button
-                                className="btn btn-sm"
-                                onClick={() => {
-                                  const next = config.pairedDevices.map((d) =>
-                                    d.id === pd.id ? { ...d, status: "connecting" as const } : d
-                                  );
-                                  persistConfig({ ...config, pairedDevices: next }, true);
-                                  window.setTimeout(() => {
-                                    const cur = useAppStore.getState().config.pairedDevices || [];
-                                    const updated = cur.map((d) =>
-                                      d.id === pd.id ? { ...d, status: "connected" as const } : d
-                                    );
-                                    persistConfig(
-                                      { ...useAppStore.getState().config, pairedDevices: updated },
-                                      true
-                                    );
-                                  }, 800);
-                                }}
-                              >
-                                <RotateCcw size={11} /> Retry
-                              </button>
-                            )}
-                            <button
-                              className="btn btn-sm"
-                              onClick={() => {
-                                if (editingDevId === pd.id) {
-                                  if (editingDevName.trim()) {
-                                    const next = config.pairedDevices.map((d) =>
-                                      d.id === pd.id ? { ...d, name: editingDevName.trim() } : d
-                                    );
-                                    persistConfig({ ...config, pairedDevices: next }, true);
-                                  }
-                                  setEditingDevId(null);
-                                } else {
-                                  setEditingDevId(pd.id);
-                                  setEditingDevName(pd.name);
-                                }
-                              }}
-                            >
-                              {editingDevId === pd.id ? "Save" : "Rename"}
-                            </button>
-                            <button
-                              className="btn-icon danger"
-                              title="Remove device"
-                              onClick={() => {
-                                const next = config.pairedDevices.filter((d) => d.id !== pd.id);
-                                persistConfig({ ...config, pairedDevices: next }, true);
-                              }}
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                    {btDevices
-                      .filter(
-                        (d) =>
-                          !(config.pairedDevices || []).some(
-                            (pd) => pd.name.toLowerCase() === d.name.toLowerCase()
-                          )
-                      )
-                      .map((d, idx) => (
-                        <tr key={`${d.name}-${d.category}-${idx}`}>
-                          <td>{d.name}</td>
-                          <td style={{ color: "var(--fg-dim)" }}>{d.category}</td>
-                          <td style={{ color: d.connected ? "var(--green)" : "var(--fg-muted)" }}>
-                            {d.connected ? "Connected" : "Paired / Offline"}
-                          </td>
-                          <td></td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
+            <DevicesView
+              restartRouting={restartRouting}
+              addAllToRouter={async () => {
+                await refreshDevices();
+                await addExternalOutputs();
+                const latest = useAppStore.getState().config;
+                persistConfig({ ...latest, activeView: "router" }, true);
+              }}
+            />
           )}
 
           {config.activeView === "health" && (
@@ -1343,7 +985,8 @@ export default function App() {
                     Auto-start routing on launch
                   </label>
                   <div className="mono" style={{ fontSize: 11, color: "var(--fg-muted)", marginBottom: 8 }}>
-                    Config: {configPath || "sync_your_ear_pods_config.json"} | Hotkey: {config.globalHotkey}
+                    Config: {configPath || "sync_your_ear_pods_config.json"}
+                    {!isAndroid && ` | Hotkey: ${config.globalHotkey}`}
                   </div>
                   <div className="toolbar-right">
                     <button
@@ -1356,9 +999,11 @@ export default function App() {
                     >
                       <Copy size={12} /> Copy Diagnostics
                     </button>
-                    <button className="btn btn-sm" onClick={() => invoke("open_config_folder")}>
-                      Open Config Folder
-                    </button>
+                    {!isAndroid && (
+                      <button className="btn btn-sm" onClick={() => invoke("open_config_folder")}>
+                        Open Config Folder
+                      </button>
+                    )}
                   </div>
                 </section>
               </div>

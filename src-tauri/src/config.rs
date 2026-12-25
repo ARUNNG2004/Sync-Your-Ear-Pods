@@ -70,16 +70,6 @@ fn default_hotkey() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PairedDevice {
-    pub id: String,
-    pub name: String,
-    pub device_type: String,
-    pub pairing_code: String,
-    pub status: String, // "connecting" | "connected" | "failed"
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -117,8 +107,6 @@ pub struct AppConfig {
     pub active_view: String,
     #[serde(default = "default_presets")]
     pub presets: Vec<PresetProfile>,
-    #[serde(default)]
-    pub paired_devices: Vec<PairedDevice>,
 }
 
 fn default_schema_version() -> u32 {
@@ -176,7 +164,6 @@ impl Default for AppConfig {
             mini_mode: false,
             active_view: default_view(),
             presets: default_presets(),
-            paired_devices: Vec::new(),
         }
     }
 }
@@ -216,7 +203,8 @@ mod tests {
             "includeInternal": false,
             "includeVirtual": false,
             "autoStart": true,
-            "activeView": "router"
+            "activeView": "router",
+            "pairedDevices": [{ "id": "x", "name": "Old entry" }]
         }"#;
         let migrated = migrate_config(v1_json).expect("migration should succeed");
         assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);

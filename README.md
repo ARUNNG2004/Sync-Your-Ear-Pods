@@ -11,6 +11,7 @@ Anyone is welcome to use, modify, and contribute to this project!
 ---
 
 ## Features
+- **In-app Bluetooth**: Find, pair, connect and forget headphones and speakers without opening the system settings (Windows and Android). Each device is listed once.
 - **Multi-Output Routing (`N` devices)**: Play system audio simultaneously on multiple Bluetooth headphones, wired headsets, and speakers.
 - **Per-Output Delay & Auto-Sync**: `0–500 ms` delay slider + numeric input per output to align Bluetooth latency drift, plus an **Auto-sync** click test.
 - **Per-Output EQ, Channel Mode & Soft Limiter**: Bass/Treble tone controls, Stereo/Mono/Left/Right channel routing, and soft-clipping limiter up to `150%` volume.
@@ -56,6 +57,25 @@ npm run tauri build
 - **Windows**: Uses native WASAPI loopback capture & multi-worker render streams.
 - **macOS**: Uses CoreAudio (`cpal`). Install [BlackHole 2ch](https://existential.audio/blackhole/) to capture system audio as a source.
 - **Linux**: Uses ALSA/PulseAudio/PipeWire (`cpal`) and auto-selects `.monitor` sources when available.
+- **macOS and Linux**: Paired devices are listed, but pairing still happens in the system settings.
+- **Android 10+**: Copies what the phone is playing to several outputs. Android plays to one Bluetooth headset at a time; you can add wired or USB headphones or the phone speaker. Not every phone can play on every pair of outputs; the router shows an error on the one that does not work. Apps can block their sound from being captured.
+- **How many Bluetooth headsets?** The app sets no limit, but they all share one Bluetooth adapter. Bluetooth allows up to 7 connections per adapter, and many adapters stutter when more than 2 or 3 headsets play at once.
+
+### Android build
+The Kotlin code lives in `src-tauri/mobile-plugin`; `src-tauri/gen/android` is generated and not committed.
+```powershell
+npx tauri android init
+cp -r src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/   # app icon
+npm run tauri android build -- --apk
+```
+On Windows, build from a folder without spaces in its path: the Android NDK linker script fails on them.
+
+Android only installs signed APKs. To let users update without uninstalling, create one key and keep it safe:
+```bash
+keytool -genkeypair -keystore release.keystore -alias syncall -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 release.keystore
+```
+Add the output as the GitHub secret `ANDROID_KEYSTORE_BASE64` and its password as `ANDROID_KEYSTORE_PASSWORD`.
 
 ---
 
