@@ -31,6 +31,7 @@ import type {
   ChannelMode,
   DeviceInventory,
   DeviceKind,
+  DeviceSnapshot,
   OutputMeterSample,
   OutputRowConfig,
   RouterStatusEvent,
@@ -107,6 +108,8 @@ export default function App() {
 
   /** Source of the running session, to notice when the system default moves away from it. */
   const routedSource = useRef("");
+  /** Routing should be on. Stays true while it waits for a second device to connect. */
+  const wantsRouting = useRef(false);
 
   const refreshDevices = useCallback(async () => {
     setRefreshing(true);
@@ -124,7 +127,7 @@ export default function App() {
   }, [pushToast, setInventory, setRefreshing, setStatusDetail]);
 
   const handleStart = useCallback(
-    async (cfgArg?: AppConfig, invArg?: DeviceInventory) => {
+    async (cfgArg?: AppConfig, invArg?: DeviceInventory, automatic = false) => {
       const cfg = cfgArg ?? useAppStore.getState().config;
       const inv = invArg ?? useAppStore.getState().inventory;
       const src = findSource(inv, cfg);
@@ -177,6 +180,11 @@ export default function App() {
       setRowStatus(() => nextStatus);
       // A running Android session waits for the other device to come back.
       if (copyCount === 0 && !(onAndroid && useAppStore.getState().running)) {
+        if (automatic) {
+          wantsRouting.current = true;
+          setStatusDetail("Waiting for another headset to connect");
+          return;
+        }
         pushToast(
           "warn",
           directCount > 0
@@ -194,6 +202,7 @@ export default function App() {
         await invoke("set_buffer_preset", { preset: cfg.bufferPreset });
         await invoke("start_routing", { sourceId: src.id, outputs: targets });
         routedSource.current = src.id;
+        wantsRouting.current = true;
         setRunning(true);
         const total = copyCount + (directCount > 0 ? 1 : 0);
         setStatusDetail(`Routing to ${total} active output(s)`);
@@ -205,6 +214,7 @@ export default function App() {
   );
 
   const handleStop = useCallback(async () => {
+    wantsRouting.current = false;
     try {
       await invoke("stop_routing");
     } finally {
@@ -218,11 +228,37 @@ export default function App() {
   /** Apply added or reconnected outputs to a running session. */
   const restartRouting = useCallback(async () => {
     const state = useAppStore.getState();
-    if (!state.running) return;
+    if (!state.running && !wantsRouting.current) return;
     // Android swaps the outputs in place; stopping there would ask to allow capturing again.
     if (state.inventory.osPlatform !== "android") await handleStop();
-    await handleStart();
+    await handleStart(undefined, undefined, state.inventory.osPlatform === "windows");
   }, [handleStart, handleStop]);
+
+  /** Put every connected headset and external device into the router. Returns how many were new. */
+  const addConnected = useCallback(() => {
+    // Read the store, not a render: callers may just have refreshed the devices.
+    const { config: cfg, inventory: inv } = useAppStore.getState();
+    return addOutputs(
+      inv.outputs.filter(
+        (d) =>
+          (d.kind !== "int" || cfg.includeInternal) && (d.kind !== "virt" || cfg.includeVirtual)
+      )
+    );
+  }, [addOutputs]);
+
+  /** Connect the paired headsets that the router uses but that are not connected yet. */
+  const reconnectSaved = useCallback(async () => {
+    const { devices } = await invoke<DeviceSnapshot>("list_known_devices");
+    for (const device of devices) {
+      const { config: cfg, inventory: inv } = useAppStore.getState();
+      const wanted = cfg.outputs.some(
+        (row) => row.enabled && row.deviceName.includes(device.name) && !findOutput(inv.outputs, row)
+      );
+      if (!wanted || device.transport !== "bluetooth" || !device.canPlay || device.outputId) continue;
+      // Switched off or out of range is normal here. The hotplug event picks up the ones that work.
+      await invoke("connect_bluetooth_device", { id: device.id }).catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     let unsubs: Array<() => void> = [];
@@ -261,7 +297,11 @@ export default function App() {
       if (disposed) return;
       setConfig(merged);
 
-      if (merged.autoStart && initialOutputs.some((o) => o.deviceId || o.deviceName)) {
+      if (merged.autoStart && inv.osPlatform === "windows") {
+        addConnected();
+        await handleStart(undefined, undefined, true);
+        reconnectSaved().catch(() => {});
+      } else if (merged.autoStart && initialOutputs.some((o) => o.deviceId || o.deviceName)) {
         window.setTimeout(() => handleStart(merged, inv), 350);
       }
     })();
@@ -285,7 +325,8 @@ export default function App() {
       }),
       listen<DeviceInventory>("devices-changed", (ev) => {
         const ids = (inv: DeviceInventory) => inv.outputs.map((o) => o.id).join("|");
-        const { inventory: before, config: cfg, running: isRunning } = useAppStore.getState();
+        const { inventory: before, config: cfg } = useAppStore.getState();
+        const isWin = ev.payload.osPlatform === "windows";
         const changed = ids(ev.payload) !== ids(before);
         setInventory(ev.payload);
         if (changed) pushToast("info", "Audio devices updated");
@@ -293,13 +334,15 @@ export default function App() {
         // other outputs get silence.
         const next = findSource(ev.payload, cfg);
         const moved =
-          ev.payload.osPlatform === "windows" &&
+          isWin &&
           cfg.followDefaultSource &&
-          isRunning &&
+          wantsRouting.current &&
           next !== undefined &&
           next.id !== routedSource.current;
+        if (changed && isWin && cfg.autoStart && wantsRouting.current) addConnected();
         if (moved) pushToast("info", `Source is now ${next.name.replace(" [Loopback]", "")}`);
-        if (moved || (changed && ev.payload.osPlatform === "android")) restartRouting();
+        // A headset that connects while routing is on starts playing right away.
+        if (moved || (changed && (isWin || ev.payload.osPlatform === "android"))) restartRouting();
       }),
       listen("hotkey-toggle-mute", () => {
         const cur = useAppStore.getState().config;
@@ -322,10 +365,12 @@ export default function App() {
       unsubs.forEach((fn) => fn());
     };
   }, [
+    addConnected,
     handleStart,
     handleStop,
     persistConfig,
     pushToast,
+    reconnectSaved,
     restartRouting,
     setConfig,
     setConfigPath,
@@ -351,21 +396,14 @@ export default function App() {
   );
 
   const addExternalOutputs = useCallback(async () => {
-    // Read the store, not this render: callers may just have refreshed the devices.
-    const { config: cfg, inventory: inv } = useAppStore.getState();
-    const added = addOutputs(
-      inv.outputs.filter(
-        (d) =>
-          (d.kind !== "int" || cfg.includeInternal) && (d.kind !== "virt" || cfg.includeVirtual)
-      )
-    );
+    const added = addConnected();
     if (added > 0) {
       pushToast("success", `Added ${added} device(s) to the router`);
       await restartRouting();
     } else {
       pushToast("info", "All connected external devices are already in the router");
     }
-  }, [addOutputs, pushToast, restartRouting]);
+  }, [addConnected, pushToast, restartRouting]);
 
   const triggerAutoSync = async () => {
     const ids = config.outputs
@@ -1015,7 +1053,9 @@ export default function App() {
                         persistConfig({ ...config, autoStart: e.target.checked }, true)
                       }
                     />
-                    Auto-start routing on launch
+                    {isWindows
+                      ? "Set up automatically: add connected headsets and start routing"
+                      : "Auto-start routing on launch"}
                   </label>
                   <div className="mono" style={{ fontSize: 11, color: "var(--fg-muted)", marginBottom: 8 }}>
                     Config: {configPath || "sync_your_ear_pods_config.json"}

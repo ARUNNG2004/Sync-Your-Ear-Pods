@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[cfg(desktop)]
 use std::process::Command;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 #[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem},
@@ -209,6 +209,43 @@ fn open_config_folder(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Bluetooth devices this run of the app connected. They are disconnected again on exit; devices
+/// that were connected before stay as they are.
+#[derive(Default)]
+struct ConnectedByApp(Mutex<Vec<String>>);
+
+impl ConnectedByApp {
+    fn add(&self, id: &str) {
+        let mut ids = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+
+    fn forget(&self, id: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|known| known != id);
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Leave the system as it was before the app opened.
+fn restore_system(app: &AppHandle) {
+    stop_audio_routing(&app.state::<RouterState>());
+    // Own threads: the Bluetooth calls need another COM mode than the UI thread has.
+    let workers: Vec<_> = app
+        .state::<ConnectedByApp>()
+        .take()
+        .into_iter()
+        .map(|id| std::thread::spawn(move || bluetooth::disconnect(&id)))
+        .collect();
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
 fn bluetooth_events(app: &AppHandle) -> EventSink {
     let app = app.clone();
     Arc::new(move |event| {
@@ -241,7 +278,14 @@ fn stop_bluetooth_discovery() {
 
 #[tauri::command]
 async fn pair_bluetooth_device(app: AppHandle, id: String) -> Result<DeviceEntry, String> {
-    blocking(move || bluetooth::pair(&id, bluetooth_events(&app))).await
+    blocking(move || {
+        let device = bluetooth::pair(&id, bluetooth_events(&app))?;
+        if cfg!(target_os = "windows") {
+            app.state::<ConnectedByApp>().add(&device.id);
+        }
+        Ok(device)
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -250,18 +294,37 @@ fn answer_bluetooth_pairing(accept: bool, pin: String) {
 }
 
 #[tauri::command]
-async fn connect_bluetooth_device(id: String) -> Result<(), String> {
-    blocking(move || bluetooth::connect(&id)).await
+async fn connect_bluetooth_device(app: AppHandle, id: String) -> Result<(), String> {
+    blocking(move || {
+        let already = cfg!(target_os = "windows")
+            && bluetooth::snapshot()?.devices.iter().any(|d| d.id == id && d.output_id.is_some());
+        bluetooth::connect(&id)?;
+        if cfg!(target_os = "windows") && !already {
+            app.state::<ConnectedByApp>().add(&id);
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-async fn disconnect_bluetooth_device(id: String) -> Result<(), String> {
-    blocking(move || bluetooth::disconnect(&id)).await
+async fn disconnect_bluetooth_device(app: AppHandle, id: String) -> Result<(), String> {
+    blocking(move || {
+        bluetooth::disconnect(&id)?;
+        app.state::<ConnectedByApp>().forget(&id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-async fn remove_bluetooth_device(id: String) -> Result<(), String> {
-    blocking(move || bluetooth::remove(&id)).await
+async fn remove_bluetooth_device(app: AppHandle, id: String) -> Result<(), String> {
+    blocking(move || {
+        bluetooth::remove(&id)?;
+        app.state::<ConnectedByApp>().forget(&id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command(async)]
@@ -382,6 +445,7 @@ pub fn run() {
 
     builder
         .manage(RouterState::default())
+        .manage(ConnectedByApp::default())
         .setup(|app| {
             #[cfg(desktop)]
             {
@@ -451,6 +515,11 @@ pub fn run() {
             set_system_bars,
             copy_diagnostics,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SyncAll");
+        .build(tauri::generate_context!())
+        .expect("error while running SyncAll")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                restore_system(app);
+            }
+        });
 }

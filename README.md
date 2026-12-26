@@ -81,7 +81,7 @@ The four pages open from the icons on the left, or at the bottom on a phone: arr
 2. For a new headset, press **Add Bluetooth device** and put the headset in pairing mode (usually: hold its button until the light blinks). Press **Pair** when it appears. A device that connects is added to the router, the list of outputs on the **Audio Router** page, for you.
 3. Open the **Audio Router** page. Leave **SOURCE** on **System default**, so SyncAll always copies from the device Windows is playing on.
 4. Press **Add External** to add any wired or USB devices as well.
-5. Press **Start Routing** and play something.
+5. Press **Start Routing** and play something. On a new installation routing starts by itself when the app opens, and begins as soon as a second device is connected.
 
 ### Android
 
@@ -134,7 +134,7 @@ Volume, mute, delay, tone and channel changes apply immediately. While routing i
 
 - add an output, choose another device for one, or turn on one that was off when routing started
 - load a preset
-- reconnect a headset that dropped out (Android does this by itself)
+- reconnect a headset that dropped out (Windows and Android do this by themselves)
 
 Each row also shows a status:
 
@@ -196,7 +196,8 @@ Judge by ear. If you hear gaps or crackling, or overruns keep climbing, try the 
 | Buffer preset | Low latency (15 ms), Balanced (30 ms, default), Stable (60 ms). Applies the next time routing starts. |
 | Include internal laptop speakers | Lets **Add External** add built-in speakers |
 | Include virtual audio utilities | Shows virtual devices such as VB-Cable and lets **Add External** add them |
-| Auto-start routing on launch | Starts routing when the app opens |
+| Set up automatically (Windows; on by default for new installations) | When the app opens, connects the saved headsets, adds connected devices to the router and starts routing. Devices that connect later join too. To keep a device out, untick its row instead of deleting it. |
+| Auto-start routing on launch (other systems) | Starts routing when the app opens |
 | Copy Diagnostics | Copies the version, system, device counts, settings path and a short log for a bug report |
 
 ### Desktop extras
@@ -205,6 +206,7 @@ Judge by ear. If you hear gaps or crackling, or overruns keep climbing, try the 
 - **Tray menu:** show the window, start or stop routing, quit.
 - **Mini mode:** the button next to the master volume shrinks the window and keeps it on top.
 - Closing the window quits the app and stops routing. Minimise it to keep listening.
+- On Windows, closing also disconnects the Bluetooth headsets that SyncAll connected, so Windows goes back to its earlier sound output. Headsets that were connected before you opened the app stay connected, and all of them stay paired.
 
 ## Getting everything in sync
 

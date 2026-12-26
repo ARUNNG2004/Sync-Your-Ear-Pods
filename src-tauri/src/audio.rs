@@ -217,8 +217,8 @@ mod platform {
     use super::*;
     use std::collections::VecDeque;
     use wasapi::{
-        get_default_device, initialize_mta, AudioClient, AudioRenderClient, Device,
-        DeviceCollection, Direction, SampleType, ShareMode, WaveFormat,
+        get_default_device, initialize_mta, AudioCaptureClient, AudioClient, AudioRenderClient,
+        Device, DeviceCollection, Direction, Handle, SampleType, ShareMode, WaveFormat,
     };
 
     fn find_render_device_by_id(id: &str) -> Result<Device, String> {
@@ -407,6 +407,39 @@ mod platform {
         state.end_session();
     }
 
+    struct Capture {
+        audio_client: AudioClient,
+        capture_client: AudioCaptureClient,
+        event: Option<Handle>,
+    }
+
+    fn open_capture(source_id: &str) -> Result<Capture, &'static str> {
+        let dev = find_render_device_by_id(source_id).map_err(|_| "Source device not found")?;
+        let mut audio_client = dev.get_iaudioclient().map_err(|_| "Failed to open source client")?;
+        let format = WaveFormat::new(32, 32, &SampleType::Float, 48000, 2, None);
+        audio_client
+            .initialize_client(&format, 200_000, &Direction::Capture, &ShareMode::Shared, true)
+            .map_err(|_| "Failed to initialize loopback stream")?;
+        let event = audio_client.set_get_eventhandle().ok();
+        let capture_client = audio_client
+            .get_audiocaptureclient()
+            .map_err(|_| "Failed to acquire capture client")?;
+        audio_client.start_stream().map_err(|_| "Failed to start loopback stream")?;
+        Ok(Capture { audio_client, capture_client, event })
+    }
+
+    /// Pause between two tries to open a device, in steps so that stopping stays quick.
+    fn wait_before_retry(running: &AtomicBool) {
+        for _ in 0..10 {
+            if !running.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    const CAPTURE_TRIES: u32 = 5;
+
     fn run_capture_loop(
         app: AppHandle,
         running: Arc<AtomicBool>,
@@ -415,53 +448,42 @@ mod platform {
         mut producers: Vec<(String, ringbuf::HeapProd<f32>, Arc<AtomicU32>)>,
     ) {
         let _ = initialize_mta();
-        let Ok(dev) = find_render_device_by_id(&source_id) else {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Source device not found");
-            return;
-        };
-
-        let Ok(mut audio_client) = dev.get_iaudioclient() else {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Failed to open source client");
-            return;
-        };
-
-        let desired_format = WaveFormat::new(32, 32, &SampleType::Float, 48000, 2, None);
-        if audio_client
-            .initialize_client(
-                &desired_format,
-                200_000,
-                &Direction::Capture,
-                &ShareMode::Shared,
-                true,
-            )
-            .is_err()
-        {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Failed to initialize loopback stream");
-            return;
+        let mut failures = 0;
+        // Windows closes the stream when a headset connects, drops out or changes mode. Reopen it.
+        while running.load(Ordering::SeqCst) {
+            match open_capture(&source_id) {
+                Ok(capture) => {
+                    failures = 0;
+                    capture_until_error(&app, &running, &meter_map, &capture, &mut producers);
+                    let _ = capture.audio_client.stop_stream();
+                }
+                Err(reason) => {
+                    failures += 1;
+                    if failures >= CAPTURE_TRIES {
+                        if running.swap(false, Ordering::SeqCst) {
+                            let _ = app.emit("routing-stopped", reason);
+                        }
+                        return;
+                    }
+                }
+            }
+            wait_before_retry(&running);
         }
-        let h_event = audio_client.set_get_eventhandle().ok();
+    }
 
-        let Ok(capture_client) = audio_client.get_audiocaptureclient() else {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Failed to acquire capture client");
-            return;
-        };
-
-        if audio_client.start_stream().is_err() {
-            running.store(false, Ordering::SeqCst);
-            let _ = app.emit("routing-stopped", "Failed to start loopback stream");
-            return;
-        }
-
+    fn capture_until_error(
+        app: &AppHandle,
+        running: &AtomicBool,
+        meter_map: &Mutex<Vec<OutputMeterSample>>,
+        capture: &Capture,
+        producers: &mut [(String, ringbuf::HeapProd<f32>, Arc<AtomicU32>)],
+    ) {
         let mut sample_queue = VecDeque::<u8>::with_capacity(48000 * 8);
         let mut last_meter = Instant::now();
 
         while running.load(Ordering::SeqCst) {
-            if capture_client.read_from_device_to_deque(&mut sample_queue).is_err() {
-                break;
+            if capture.capture_client.read_from_device_to_deque(&mut sample_queue).is_err() {
+                return;
             }
             if sample_queue.len() >= 8 {
                 let bytes: Vec<u8> = sample_queue.drain(..).collect();
@@ -470,7 +492,7 @@ mod platform {
                     floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
 
-                for (_, prod, overruns) in &mut producers {
+                for (_, prod, overruns) in producers.iter_mut() {
                     let pushed = prod.push_slice(&floats);
                     if pushed < floats.len() {
                         overruns.fetch_add(1, Ordering::Relaxed);
@@ -489,14 +511,12 @@ mod platform {
                     }
                     last_meter = Instant::now();
                 }
-            } else if let Some(ref ev) = h_event {
+            } else if let Some(ev) = &capture.event {
                 let _ = ev.wait_for_event(50);
             } else {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-
-        let _ = audio_client.stop_stream();
     }
 
     /// 250 ms and 60 ms of stereo audio at 48 kHz.
@@ -525,6 +545,44 @@ mod platform {
         Ok(())
     }
 
+    struct Output {
+        audio_client: AudioClient,
+        render_client: AudioRenderClient,
+        rate: u32,
+        buffer_frames: u32,
+    }
+
+    /// Open a device for playback. The error is the row's state and text.
+    fn open_output(
+        device_id: &str,
+        buffer_hns: i64,
+    ) -> Result<Output, (&'static str, &'static str)> {
+        let dev = find_render_device_by_id(device_id).map_err(|_| ("offline", "Offline"))?;
+        let open = || dev.get_iaudioclient().map_err(|_| ("error", "Open failed"));
+
+        let mix_rate = open()?.get_mixformat().map(|f| f.get_samplespersec()).unwrap_or(48000);
+        // The device's own rate first, then common ones, then let Windows convert.
+        let attempts = [(mix_rate, false), (48000, false), (44100, false), (48000, true)];
+        for (rate, convert) in attempts {
+            // A client that failed to initialize cannot be used again.
+            let mut audio_client = open()?;
+            let format = WaveFormat::new(32, 32, &SampleType::Float, rate as usize, 2, None);
+            if audio_client
+                .initialize_client(&format, buffer_hns, &Direction::Render, &ShareMode::Shared, convert)
+                .is_err()
+            {
+                continue;
+            }
+            let _ = audio_client.set_get_eventhandle();
+            let render_client =
+                audio_client.get_audiorenderclient().map_err(|_| ("error", "Render failed"))?;
+            let buffer_frames = audio_client.get_bufferframecount().unwrap_or(2048);
+            audio_client.start_stream().map_err(|_| ("error", "Start failed"))?;
+            return Ok(Output { audio_client, render_client, rate, buffer_frames });
+        }
+        Err(("error", "Format unsupported"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_output_worker(
         app: AppHandle,
@@ -539,64 +597,51 @@ mod platform {
         mut cons: ringbuf::HeapCons<f32>,
     ) {
         let _ = initialize_mta();
-        let Ok(dev) = find_render_device_by_id(&row.device_id) else {
-            emit_status(&app, &row.uid, "offline", "Offline");
-            return;
-        };
-
-        let Ok(mut audio_client) = dev.get_iaudioclient() else {
-            emit_status(&app, &row.uid, "error", "Open failed");
-            return;
-        };
-
-        // Query device mix format first, then fall back cleanly
-        let mix_rate = audio_client
-            .get_mixformat()
-            .map(|f| f.get_samplespersec())
-            .unwrap_or(48000);
-        let candidate_rates = [mix_rate, 48000, 44100];
-        let mut chosen_rate = 48000;
-        let mut initialized = false;
-
-        for &rate in &candidate_rates {
-            let fmt = WaveFormat::new(32, 32, &SampleType::Float, rate as usize, 2, None);
-            if audio_client
-                .initialize_client(&fmt, buffer_hns, &Direction::Render, &ShareMode::Shared, false)
-                .is_ok()
-            {
-                chosen_rate = rate;
-                initialized = true;
-                break;
+        let mut last_error = None;
+        // A Bluetooth headset often refuses the first tries right after it connects, and can drop
+        // out later. Keep trying until routing stops.
+        while running.load(Ordering::SeqCst) {
+            let error = match open_output(&row.device_id, buffer_hns) {
+                Ok(output) => {
+                    last_error = None;
+                    let played = play_until_error(
+                        &app, &running, &params_map, &master_vol, &master_mute, &meter_map,
+                        &overruns, &row, &mut cons, &output,
+                    );
+                    let _ = output.audio_client.stop_stream();
+                    if played.is_ok() {
+                        return;
+                    }
+                    ("error", "Reconnecting...")
+                }
+                Err(error) => error,
+            };
+            if last_error != Some(error) && running.load(Ordering::SeqCst) {
+                emit_status(&app, &row.uid, error.0, error.1);
+                last_error = Some(error);
             }
+            wait_before_retry(&running);
         }
-        if !initialized {
-            let fmt = WaveFormat::new(32, 32, &SampleType::Float, 48000, 2, None);
-            if audio_client
-                .initialize_client(&fmt, buffer_hns, &Direction::Render, &ShareMode::Shared, true)
-                .is_ok()
-            {
-                chosen_rate = 48000;
-                initialized = true;
-            }
-        }
-        if !initialized {
-            emit_status(&app, &row.uid, "error", "Format unsupported");
-            return;
-        }
-        let _ = audio_client.set_get_eventhandle();
+    }
 
-        let Ok(render_client) = audio_client.get_audiorenderclient() else {
-            emit_status(&app, &row.uid, "error", "Render failed");
-            return;
-        };
+    /// Play the queue until routing stops (`Ok`) or the device fails (`Err`).
+    #[allow(clippy::too_many_arguments)]
+    fn play_until_error(
+        app: &AppHandle,
+        running: &AtomicBool,
+        params_map: &Mutex<HashMap<String, OutputParams>>,
+        master_vol: &AtomicU32,
+        master_mute: &AtomicBool,
+        meter_map: &Mutex<Vec<OutputMeterSample>>,
+        overruns: &AtomicU32,
+        row: &OutputRowConfig,
+        cons: &mut ringbuf::HeapCons<f32>,
+        output: &Output,
+    ) -> Result<(), wasapi::WasapiError> {
+        let Output { audio_client, render_client, rate, buffer_frames } = output;
+        let (chosen_rate, buffer_frames) = (*rate, *buffer_frames);
 
-        let buffer_frames = audio_client.get_bufferframecount().unwrap_or(2048);
-        if audio_client.start_stream().is_err() {
-            emit_status(&app, &row.uid, "error", "Start failed");
-            return;
-        }
-
-        emit_status(&app, &row.uid, "live", "Playing");
+        emit_status(app, &row.uid, "live", "Playing");
         let mut last_state = ("live".to_string(), "Playing".to_string());
         let mut delay_line = DelayLine::new(chosen_rate, 550);
         let mut eq = ToneEq::new(chosen_rate);
@@ -632,7 +677,7 @@ mod platform {
                 ("live".to_string(), "Playing".to_string())
             };
             if next_status != last_state {
-                emit_status(&app, &row.uid, &next_status.0, &next_status.1);
+                emit_status(app, &row.uid, &next_status.0, &next_status.1);
                 last_state = next_status;
             }
 
@@ -707,13 +752,9 @@ mod platform {
                 last_meter = Instant::now();
             }
 
-            if write_block(&audio_client, &render_client, &running, &block).is_err() {
-                emit_status(&app, &row.uid, "error", "Stream error");
-                break;
-            }
+            write_block(audio_client, render_client, running, &block)?;
         }
-
-        let _ = audio_client.stop_stream();
+        Ok(())
     }
 
     pub fn test_output(device_id: String) -> Result<(), String> {

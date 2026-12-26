@@ -160,7 +160,8 @@ impl Default for AppConfig {
             outputs: vec![],
             include_internal: false,
             include_virtual: false,
-            auto_start: false,
+            // Android asks for permission on every start, and macOS and Linux need a source first.
+            auto_start: cfg!(target_os = "windows"),
             start_minimized: false,
             launch_with_os: false,
             master_volume: 100.0,
